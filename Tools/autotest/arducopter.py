@@ -1810,6 +1810,114 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         # we are not at the home location - reboot so the next test starts there
         self.reboot_sitl()
 
+    def GCSFailsafeBrakeHold(self):
+        '''Test GCS failsafe hold in Brake before RTL (FS_GCS_HOLD)'''
+        hold = 30
+        gcs_timeout = 3
+        good_period = 2 * gcs_timeout
+
+        def assert_mode_for(mode, seconds):
+            self.progress("Ensuring mode %s for %.0fs" % (mode, seconds))
+            tstart = self.get_sim_time()
+            while self.get_sim_time_cached() - tstart < seconds:
+                if not self.mode_is(mode, drain_mav=False, poll=False):
+                    raise NotAchievedException("Expected mode %s, got %s" % (mode, self.mav.flightmode))
+
+        def lose_link_and_wait_for_hold():
+            self.set_heartbeat_rate(0)
+            self.wait_statustext("GCS Failsafe: Brake, RTL in %us" % hold, timeout=gcs_timeout + 10)
+            self.wait_mode("BRAKE", timeout=5)
+            return self.get_sim_time()
+
+        def restore_link():
+            self.set_heartbeat_rate(self.speedup)
+
+        def assert_rtl_at_deadline(t0):
+            self.wait_mode("RTL", timeout=hold + 5)
+            elapsed = self.get_sim_time() - t0
+            self.progress("RTL %.1fs after the hold started" % elapsed)
+            if elapsed < hold - 2 or elapsed > hold + 3:
+                raise NotAchievedException("RTL after %.1fs, expected about %us" % (elapsed, hold))
+
+        self.set_parameter("MAV_GCS_SYSID", self.mav.source_system)
+        self.context_push()
+        self.setGCSfailsafe(1)
+        self.set_parameters({
+            "FS_OPTIONS": 0,
+            "FS_GCS_TIMEOUT": gcs_timeout,
+            "FS_GCS_HOLD": hold,
+        })
+        self.takeoffAndMoveAway()
+
+        self.start_subtest("Link stays lost: Brake for the hold time, then RTL")
+        t0 = lose_link_and_wait_for_hold()
+        assert_mode_for("BRAKE", hold - 5)
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link good for twice FS_GCS_TIMEOUT: hold cancelled, stays in Brake")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(5, reason="link to stay lost")
+        restore_link()
+        self.wait_statustext("GCS link back, RTL in", timeout=10)
+        t_back = self.get_sim_time()
+        self.wait_statustext("GCS link good", timeout=good_period + 5)
+        good_after = self.get_sim_time() - t_back
+        self.progress("Link good reported %.1fs after link back" % good_after)
+        if good_after < good_period - 1:
+            raise NotAchievedException("Link good reported too early (%.1fs)" % good_after)
+        # past the original deadline: no RTL
+        assert_mode_for("BRAKE", max(0, t0 + hold + 5 - self.get_sim_time()))
+
+        self.start_subtest("New link loss while in Brake starts a new hold")
+        lose_link_and_wait_for_hold()
+        restore_link()
+        self.wait_statustext("GCS link good", timeout=good_period + 10)
+        assert_mode_for("BRAKE", 5)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link flaps during the hold: original deadline kept")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(4, reason="link to stay lost")
+        restore_link()
+        self.wait_statustext("GCS link back, RTL in", timeout=10)
+        self.delay_sim_time(2, reason="link up for less than the good period")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe: RTL in", timeout=gcs_timeout + 10)
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Mode change during the hold cancels it")
+        self.context_collect("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        self.change_mode("LOITER")
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        assert_mode_for("LOITER", max(0, t0 + hold + 5 - self.get_sim_time()))
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.start_subtest("Link loss during RTL: RTL is not interrupted")
+        self.change_mode("RTL")
+        self.delay_sim_time(2, reason="RTL to start")
+        self.context_clear_collection("STATUSTEXT")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe", timeout=gcs_timeout + 10)
+        assert_mode_for("RTL", 10)
+        if self.statustext_in_collections("Brake, RTL in"):
+            raise NotAchievedException("Hold started during RTL")
+        self.wait_rtl_complete()
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
     def TerrainFailsafe(self):
         '''test that auto mode triggers terrain failsafe if waypoint alt frame is terrain and terrain database is disabled'''
         # allow arming and takeoff in Auto mode
@@ -22830,6 +22938,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             self.AuxFunctionsInMission,
             self.ThrowModeRPMMin,
             self.GCSFailsafe,
+            self.GCSFailsafeBrakeHold,
             self.StabilityPatch,
             self.AC_Avoidance_Proximity_AVOID_ALT_MIN,
             self.SetpointGlobalPos,
