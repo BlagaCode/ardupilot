@@ -125,6 +125,11 @@ void Copter::handle_battery_failsafe(const char *type_str, const int8_t action)
 // failsafe_gcs_check - check for ground station failsafe
 void Copter::failsafe_gcs_check()
 {
+#if MODE_BRAKE_ENABLED
+    // run the FS_GCS_HOLD countdown, if one is active
+    failsafe_gcs_hold_update();
+#endif
+
     // Bypass GCS failsafe checks if disabled or GCS never connected
     if (g.failsafe_gcs == FS_GCS_DISABLED) {
         return;
@@ -228,6 +233,22 @@ void Copter::failsafe_gcs_on_event(void)
         announce_failsafe("GCS");
     }
 
+#if MODE_BRAKE_ENABLED
+    // FS_GCS_HOLD: hold in Brake before the RTL, only when the configured action is RTL
+    if (desired_action == FailsafeAction::RTL && g.failsafe_gcs == FS_GCS_Action::ALWAYS_RTL) {
+        if (gcs_fs_hold.active) {
+            // link lost again during the hold: keep the original deadline
+            gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+            return;
+        }
+        if (failsafe_gcs_hold_start()) {
+            return;
+        }
+    } else if (gcs_fs_hold.active) {
+        failsafe_gcs_hold_cancel();
+    }
+#endif
+
     // Call the failsafe action handler
     do_failsafe_action(desired_action, ModeReason::GCS_FAILSAFE);
 }
@@ -238,6 +259,129 @@ void Copter::failsafe_gcs_off_event(void)
     gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe Cleared");
     LOGGER_WRITE_ERROR(LogErrorSubsystem::FAILSAFE_GCS, LogErrorCode::FAILSAFE_RESOLVED);
 }
+
+#if MODE_BRAKE_ENABLED
+// the GCS link counts as good for FS_GCS_HOLD while no heartbeat gap is longer than this
+static constexpr uint32_t FS_GCS_HOLD_LINK_GAP_MS = 2000;
+// interval between countdown messages during the hold
+static constexpr uint32_t FS_GCS_HOLD_MSG_INTERVAL_MS = 10000;
+
+// failsafe_gcs_hold_start - try to start the FS_GCS_HOLD hold in Brake mode
+// returns false if no hold was started and the RTL should start immediately
+bool Copter::failsafe_gcs_hold_start()
+{
+    if (g2.fs_gcs_hold <= 0) {
+        return false;
+    }
+
+    // never interrupt a return or a landing that is already in progress
+    switch (flightmode->mode_number()) {
+    case Mode::Number::RTL:
+    case Mode::Number::SMART_RTL:
+    case Mode::Number::LAND:
+    case Mode::Number::AUTO_RTL:
+        return false;
+    default:
+        break;
+    }
+    if (flightmode->is_landing()) {
+        return false;
+    }
+
+    if (!set_mode(Mode::Number::BRAKE, ModeReason::GCS_FAILSAFE)) {
+        // e.g. no position estimate: no hold, RTL (or LAND) immediately
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: Brake failed");
+        return false;
+    }
+    AP_Notify::events.failsafe_mode_change = 1;
+
+    const uint32_t now_ms = millis();
+    gcs_fs_hold.active = true;
+    gcs_fs_hold.link_good = false;
+    gcs_fs_hold.start_ms = now_ms;
+    gcs_fs_hold.hold_ms = uint32_t(g2.fs_gcs_hold.get()) * 1000U;
+    gcs_fs_hold.link_good_start_ms = 0;
+    gcs_fs_hold.last_msg_ms = now_ms;
+    gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: Brake, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+    return true;
+}
+
+// failsafe_gcs_hold_update - run the FS_GCS_HOLD countdown, called at 3Hz
+void Copter::failsafe_gcs_hold_update()
+{
+    if (!gcs_fs_hold.active) {
+        return;
+    }
+
+    // any mode change (pilot, GCS, script or another failsafe) cancels the hold
+    if (flightmode->mode_number() != Mode::Number::BRAKE || control_mode_reason != ModeReason::GCS_FAILSAFE) {
+        failsafe_gcs_hold_cancel();
+        return;
+    }
+
+    // landed or disarmed, or the hold has been configured off
+    if (!motors->armed() || ap.land_complete ||
+        g.failsafe_gcs != FS_GCS_Action::ALWAYS_RTL || g2.fs_gcs_hold <= 0) {
+        failsafe_gcs_hold_cancel();
+        return;
+    }
+
+    const uint32_t now_ms = millis();
+
+    // track the GCS link: good while no heartbeat gap is longer than FS_GCS_HOLD_LINK_GAP_MS
+    const uint32_t gcs_last_seen_ms = gcs().sysid_mygcs_last_seen_time_ms();
+    const bool link_good = (gcs_last_seen_ms != 0) && (now_ms - gcs_last_seen_ms <= FS_GCS_HOLD_LINK_GAP_MS);
+    if (link_good && !gcs_fs_hold.link_good) {
+        // a new good-link period starts; re-announce the state as earlier messages may have been lost
+        gcs_fs_hold.link_good_start_ms = now_ms;
+        gcs_fs_hold.last_msg_ms = now_ms;
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS link back, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+    }
+    gcs_fs_hold.link_good = link_good;
+
+    // link good for twice FS_GCS_TIMEOUT: cancel the countdown, remain in Brake
+    const uint32_t good_period_ms = uint32_t(constrain_float(g2.fs_gcs_timeout * 2000.0f, 0.0f, UINT32_MAX));
+    if (link_good && (now_ms - gcs_fs_hold.link_good_start_ms >= good_period_ms)) {
+        gcs_fs_hold.active = false;
+        gcs().send_text(MAV_SEVERITY_NOTICE, "GCS link good");
+        return;
+    }
+
+    // countdown expired: start the configured RTL
+    if (now_ms - gcs_fs_hold.start_ms >= gcs_fs_hold.hold_ms) {
+        gcs_fs_hold.active = false;
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL");
+        do_failsafe_action(FailsafeAction::RTL, ModeReason::GCS_FAILSAFE);
+        return;
+    }
+
+    // periodic countdown message
+    if (now_ms - gcs_fs_hold.last_msg_ms >= FS_GCS_HOLD_MSG_INTERVAL_MS) {
+        gcs_fs_hold.last_msg_ms = now_ms;
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+    }
+}
+
+// failsafe_gcs_hold_cancel - cancel the FS_GCS_HOLD countdown, keeping the current mode
+void Copter::failsafe_gcs_hold_cancel()
+{
+    if (!gcs_fs_hold.active) {
+        return;
+    }
+    gcs_fs_hold.active = false;
+    gcs().send_text(MAV_SEVERITY_NOTICE, "GCS Failsafe: hold cancelled");
+}
+
+// failsafe_gcs_hold_remaining_s - seconds left until the FS_GCS_HOLD RTL, rounded up
+uint32_t Copter::failsafe_gcs_hold_remaining_s() const
+{
+    const uint32_t elapsed_ms = millis() - gcs_fs_hold.start_ms;
+    if (elapsed_ms >= gcs_fs_hold.hold_ms) {
+        return 0;
+    }
+    return (gcs_fs_hold.hold_ms - elapsed_ms + 999U) / 1000U;
+}
+#endif  // MODE_BRAKE_ENABLED
 
 // executes terrain failsafe if data is missing for longer than a few seconds
 void Copter::failsafe_terrain_check()
