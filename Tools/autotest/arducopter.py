@@ -1415,15 +1415,57 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.wait_statustext("GCS Failsafe Cleared", timeout=60)
         self.change_mode("LOITER")
 
-        self.start_subtest("Mode change during the hold cancels it")
+        self.start_subtest("Mode change after the link is back cancels the hold")
         self.context_collect("STATUSTEXT")
         t0 = lose_link_and_wait_for_hold()
         self.delay_sim_time(3, reason="hold to run")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=10, check_context=True)
         self.change_mode("LOITER")
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        assert_mode_for("LOITER", max(0, t0 + hold + 5 - self.get_sim_time()))
+
+        self.start_subtest("RC mode switch with healthy RC cancels the hold while the link is lost")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_rc(5, 1650)  # FLTMODE5 = LOITER
+        self.wait_mode("LOITER", timeout=10)
         self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
         assert_mode_for("LOITER", max(0, t0 + hold + 5 - self.get_sim_time()))
         restore_link()
         self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        # put the mode switch back to its default position without leaving LOITER
+        self.set_parameter("FLTMODE6", 5)
+        self.set_rc(5, 1800)
+
+        self.start_subtest("GCS mode change while the link is lost keeps the deadline")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        # a mode command that gets through although the link is lost
+        self.change_mode("LOITER")
+        self.wait_statustext("GCS Failsafe: no link, RTL in", timeout=10, check_context=True)
+        if self.statustext_in_collections("hold cancelled"):
+            raise NotAchievedException("Hold cancelled without a link")
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Mode change away and back to Brake without a link keeps the deadline")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        self.change_mode("LOITER")
+        self.delay_sim_time(2, reason="LOITER")
+        self.change_mode("BRAKE")
+        assert_rtl_at_deadline(t0)
+        if self.statustext_in_collections("hold cancelled"):
+            raise NotAchievedException("Hold cancelled without a link")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
 
         self.start_subtest("Link loss during RTL: RTL is not interrupted")
         self.change_mode("RTL")
