@@ -420,6 +420,18 @@ private:
         uint8_t deadreckon          : 1; // true if a dead reckoning failsafe has triggered
     } failsafe;
 
+#if MODE_BRAKE_ENABLED
+    // GCS failsafe hold (FS_GCS_HOLD): Brake for a while before the GCS failsafe RTL
+    struct {
+        bool active;                    // true while the hold countdown is running
+        bool link_good;                 // true if the GCS link was good at the last check
+        uint32_t start_ms;              // system time the hold started
+        uint32_t hold_ms;               // hold duration, fixed when the hold starts
+        uint32_t link_good_start_ms;    // start of the current good-link period
+        uint32_t last_msg_ms;           // last time a countdown message was sent
+    } gcs_fs_hold;
+#endif
+
     bool any_failsafe_triggered() const {
         return failsafe.radio || battery.has_failsafed() || failsafe.gcs || failsafe.ekf || failsafe.terrain || failsafe.adsb || failsafe.deadreckon;
     }
@@ -834,6 +846,12 @@ private:
     void failsafe_gcs_check();
     void failsafe_gcs_on_event(void);
     void failsafe_gcs_off_event(void);
+#if MODE_BRAKE_ENABLED
+    bool failsafe_gcs_hold_start();
+    void failsafe_gcs_hold_update();
+    void failsafe_gcs_hold_cancel();
+    uint32_t failsafe_gcs_hold_remaining_s() const;
+#endif
     void failsafe_terrain_check();
     void failsafe_terrain_set_status(bool data_ok);
     void failsafe_terrain_on_event();

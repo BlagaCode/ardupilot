@@ -1192,6 +1192,17 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     AP_SUBGROUPPTR(mode_flip_ptr, "FLIP_", 23, ParametersG2, ModeFlip),
 #endif
 
+#if MODE_BRAKE_ENABLED
+    // @Param: FS_GCS_HOLD
+    // @DisplayName: GCS failsafe hold time
+    // @Description: Time to hold in Brake mode before the GCS failsafe RTL is started. Used only when FS_GCS_ENABLE is 1 (RTL) and the vehicle is not already returning or landing. The hold starts once the GCS failsafe triggers (after FS_GCS_TIMEOUT). The hold is cancelled, leaving the vehicle in Brake mode, once the GCS link has been good (no heartbeat gap longer than 2 seconds) for twice FS_GCS_TIMEOUT. Any flight mode change also cancels the hold. If twice FS_GCS_TIMEOUT is longer than this hold time, link recovery can never cancel the hold and RTL always follows unless the flight mode is changed. If Brake mode cannot be entered, RTL starts immediately. 0 disables the hold.
+    // @Units: s
+    // @Range: 0 120
+    // @Increment: 1
+    // @User: Standard
+    AP_GROUPINFO("FS_GCS_HOLD", 25, ParametersG2, fs_gcs_hold, 0),
+#endif
+
     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
 
     AP_GROUPEND
