@@ -424,6 +424,8 @@ private:
         uint32_t hold_ms;               // hold duration, fixed when the hold starts
         uint32_t link_good_start_ms;    // start of the current good-link period
         uint32_t last_msg_ms;           // last time a countdown message was sent
+        Mode::Number last_mode;         // mode seen at the last check, to detect mode changes
+        ModeReason last_reason;         // mode reason seen at the last check
     } gcs_fs_hold;
 #endif
 
@@ -824,6 +826,8 @@ private:
     bool failsafe_gcs_hold_start();
     void failsafe_gcs_hold_update();
     void failsafe_gcs_hold_cancel();
+    bool failsafe_gcs_hold_mode_change_cancels(ModeReason reason) const;
+    bool failsafe_gcs_hold_is_returning_or_landing() const;
     uint32_t failsafe_gcs_hold_remaining_s() const;
 #endif
     void failsafe_terrain_check();

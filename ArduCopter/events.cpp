@@ -275,16 +275,7 @@ bool Copter::failsafe_gcs_hold_start()
     }
 
     // never interrupt a return or a landing that is already in progress
-    switch (flightmode->mode_number()) {
-    case Mode::Number::RTL:
-    case Mode::Number::SMART_RTL:
-    case Mode::Number::LAND:
-    case Mode::Number::AUTO_RTL:
-        return false;
-    default:
-        break;
-    }
-    if (flightmode->is_landing()) {
+    if (failsafe_gcs_hold_is_returning_or_landing()) {
         return false;
     }
 
@@ -302,6 +293,8 @@ bool Copter::failsafe_gcs_hold_start()
     gcs_fs_hold.hold_ms = uint32_t(g2.fs_gcs_hold.get()) * 1000U;
     gcs_fs_hold.link_good_start_ms = 0;
     gcs_fs_hold.last_msg_ms = now_ms;
+    gcs_fs_hold.last_mode = Mode::Number::BRAKE;
+    gcs_fs_hold.last_reason = ModeReason::GCS_FAILSAFE;
     gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: Brake, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
     return true;
 }
@@ -313,12 +306,6 @@ void Copter::failsafe_gcs_hold_update()
         return;
     }
 
-    // any mode change (pilot, GCS, script or another failsafe) cancels the hold
-    if (flightmode->mode_number() != Mode::Number::BRAKE || control_mode_reason != ModeReason::GCS_FAILSAFE) {
-        failsafe_gcs_hold_cancel();
-        return;
-    }
-
     // landed or disarmed, or the hold has been configured off
     if (!motors->armed() || ap.land_complete ||
         g.failsafe_gcs != FS_GCS_Action::ALWAYS_RTL || g2.fs_gcs_hold <= 0) {
@@ -327,6 +314,21 @@ void Copter::failsafe_gcs_hold_update()
     }
 
     const uint32_t now_ms = millis();
+
+    // mode change: cancel the countdown only if it is safe to do so,
+    // otherwise accept the new mode but keep the deadline
+    const Mode::Number mode = flightmode->mode_number();
+    const ModeReason reason = control_mode_reason;
+    if (mode != gcs_fs_hold.last_mode || reason != gcs_fs_hold.last_reason) {
+        gcs_fs_hold.last_mode = mode;
+        gcs_fs_hold.last_reason = reason;
+        if (failsafe_gcs_hold_mode_change_cancels(reason)) {
+            failsafe_gcs_hold_cancel();
+            return;
+        }
+        gcs_fs_hold.last_msg_ms = now_ms;
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: no link, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+    }
 
     // track the GCS link: good while no heartbeat gap is longer than FS_GCS_HOLD_LINK_GAP_MS
     const uint32_t gcs_last_seen_ms = gcs().sysid_mygcs_last_seen_time_ms();
@@ -347,9 +349,13 @@ void Copter::failsafe_gcs_hold_update()
         return;
     }
 
-    // countdown expired: start the configured RTL
+    // countdown expired: start the configured RTL, unless already returning or landing
     if (now_ms - gcs_fs_hold.start_ms >= gcs_fs_hold.hold_ms) {
         gcs_fs_hold.active = false;
+        if (failsafe_gcs_hold_is_returning_or_landing()) {
+            gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: continuing return/landing");
+            return;
+        }
         gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL");
         do_failsafe_action(FailsafeAction::RTL, ModeReason::GCS_FAILSAFE);
         return;
@@ -359,6 +365,58 @@ void Copter::failsafe_gcs_hold_update()
     if (now_ms - gcs_fs_hold.last_msg_ms >= FS_GCS_HOLD_MSG_INTERVAL_MS) {
         gcs_fs_hold.last_msg_ms = now_ms;
         gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+    }
+}
+
+// failsafe_gcs_hold_mode_change_cancels - true if a mode change during the hold may cancel the countdown.
+// A cancel must never leave the vehicle without a GCS failsafe while the link is lost: the GCS
+// failsafe is edge triggered, so it does not trigger again until the link has come back.
+bool Copter::failsafe_gcs_hold_mode_change_cancels(ModeReason reason) const
+{
+    // a) the GCS link is back: a later link loss triggers the GCS failsafe again
+    if (!failsafe.gcs) {
+        return true;
+    }
+
+    // b) the pilot changed mode on a healthy RC link
+    if ((reason == ModeReason::RC_COMMAND || reason == ModeReason::AUX_FUNCTION) && rc().has_valid_input()) {
+        return true;
+    }
+
+    // c) the vehicle is returning or landing, or another failsafe has taken over
+    if (failsafe_gcs_hold_is_returning_or_landing()) {
+        return true;
+    }
+    switch (reason) {
+    case ModeReason::RADIO_FAILSAFE:
+    case ModeReason::BATTERY_FAILSAFE:
+    case ModeReason::GCS_FAILSAFE:
+    case ModeReason::EKF_FAILSAFE:
+    case ModeReason::GPS_GLITCH:
+    case ModeReason::FENCE_BREACHED:
+    case ModeReason::TERRAIN_FAILSAFE:
+    case ModeReason::CRASH_FAILSAFE:
+    case ModeReason::FAILSAFE:
+    case ModeReason::TERMINATE:
+    case ModeReason::DEADRECKON_FAILSAFE:
+        return true;
+    default:
+        // e.g. GCS command, scripting or ADS-B avoidance while the link is lost
+        return false;
+    }
+}
+
+// failsafe_gcs_hold_is_returning_or_landing - true if the vehicle is returning home or landing
+bool Copter::failsafe_gcs_hold_is_returning_or_landing() const
+{
+    switch (flightmode->mode_number()) {
+    case Mode::Number::RTL:
+    case Mode::Number::SMART_RTL:
+    case Mode::Number::LAND:
+    case Mode::Number::AUTO_RTL:
+        return true;
+    default:
+        return flightmode->is_landing();
     }
 }
 
