@@ -1353,7 +1353,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.progress("Ensuring mode %s for %.0fs" % (mode, seconds))
         tstart = self.get_sim_time()
         while self.get_sim_time_cached() - tstart < seconds:
-            if not self.mode_is(mode, drain_mav=False, poll=False):
+            if not self.mode_is(mode, drain_mav=False):
                 raise NotAchievedException("Expected mode %s, got %s" % (mode, self.mav.flightmode))
 
     def gcs_hold_lose_link(self):
@@ -1366,6 +1366,26 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
     def gcs_hold_restore_link(self):
         self.set_heartbeat_rate(self.speedup)
+
+    def gcs_hold_batt_failsafe_init(self):
+        '''configure the common battery failsafe parameters'''
+        self.progress("Configure battery failsafe parameters")
+        self.set_parameters({
+            'BATT_LOW_VOLT': 11.5,
+            'BATT_CRT_VOLT': 10.1,
+            'BATT_FS_LOW_ACT': 0,
+            'BATT_FS_CRT_ACT': 0,
+            'FS_OPTIONS': 0,
+            'SIM_BATT_VOLTAGE': 12.5,
+        })
+
+    def gcs_hold_clear_battery_failsafe(self):
+        '''clears battery failsafe (and resets % to 100)'''
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_BATTERY_RESET,
+            p1=65535,   # battery mask
+            p2=100,      # percentage
+        )
 
     def gcs_hold_assert_rtl_at_deadline(self, t0):
         '''RTL must start when the hold time has passed since t0, reported as "GCS Failsafe: RTL"'''
@@ -1614,7 +1634,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.context_push()
         self.context_collect("STATUSTEXT")
         self.gcs_hold_setup()
-        self.batt_failsafe_init()
+        self.gcs_hold_batt_failsafe_init()
         self.set_parameter("BATT_FS_LOW_ACT", 2)  # RTL
         self.takeoffAndMoveAway()
 
@@ -1630,7 +1650,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.gcs_hold_restore_link()
         self.wait_statustext("GCS Failsafe Cleared", timeout=60)
         self.set_parameter("SIM_BATT_VOLTAGE", 12.5)
-        self.clear_battery_failsafe()
+        self.gcs_hold_clear_battery_failsafe()
         self.change_mode("LOITER")
 
         self.start_subtest("Battery failsafe Brake during the hold: countdown kept, RTL at the deadline (KI-1)")
@@ -1646,7 +1666,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.gcs_hold_restore_link()
         self.wait_statustext("GCS Failsafe Cleared", timeout=60)
         self.set_parameter("SIM_BATT_VOLTAGE", 12.5)
-        self.clear_battery_failsafe()
+        self.gcs_hold_clear_battery_failsafe()
         self.change_mode("LAND")
         self.wait_disarmed(timeout=120)
 
