@@ -1177,7 +1177,7 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @Range: 0 120
     // @Increment: 1
     // @User: Standard
-    AP_GROUPINFO("FS_GCS_HOLD", 25, ParametersG2, fs_gcs_hold, 0),
+    AP_GROUPINFO("FS_GCS_HOLD", 50, ParametersG2, fs_gcs_hold, 0),
 #endif
 
     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
