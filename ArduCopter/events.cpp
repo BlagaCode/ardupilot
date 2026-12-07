@@ -235,7 +235,7 @@ void Copter::failsafe_gcs_on_event(void)
 
 #if MODE_BRAKE_ENABLED
     // FS_GCS_HOLD: hold in Brake before the RTL, only when the configured action is RTL
-    if (desired_action == FailsafeAction::RTL && g.failsafe_gcs == FS_GCS_Action::ALWAYS_RTL) {
+    if (desired_action == FailsafeAction::RTL && g.failsafe_gcs == FS_GCS_ENABLED_ALWAYS_RTL) {
         if (gcs_fs_hold.active) {
             // link lost again during the hold: keep the original deadline
             gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
@@ -308,7 +308,7 @@ void Copter::failsafe_gcs_hold_update()
 
     // landed or disarmed, or the hold has been configured off
     if (!motors->armed() || ap.land_complete ||
-        g.failsafe_gcs != FS_GCS_Action::ALWAYS_RTL || g2.fs_gcs_hold <= 0) {
+        g.failsafe_gcs != FS_GCS_ENABLED_ALWAYS_RTL || g2.fs_gcs_hold <= 0) {
         failsafe_gcs_hold_cancel();
         return;
     }
