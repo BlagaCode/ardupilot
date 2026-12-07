@@ -823,6 +823,7 @@ private:
     void failsafe_gcs_on_event(void);
     void failsafe_gcs_off_event(void);
 #if MODE_BRAKE_ENABLED
+    bool failsafe_gcs_hold_on_event(FailsafeAction desired_action);
     bool failsafe_gcs_hold_start();
     void failsafe_gcs_hold_update();
     void failsafe_gcs_hold_cancel();
