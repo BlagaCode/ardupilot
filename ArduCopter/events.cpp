@@ -327,7 +327,11 @@ void Copter::failsafe_gcs_hold_update()
             return;
         }
         gcs_fs_hold.last_msg_ms = now_ms;
-        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: no link, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+        if (failsafe.gcs) {
+            gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: no link, RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+        } else {
+            gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL in %us", unsigned(failsafe_gcs_hold_remaining_s()));
+        }
     }
 
     // track the GCS link: good while no heartbeat gap is longer than FS_GCS_HOLD_LINK_GAP_MS
@@ -373,13 +377,21 @@ void Copter::failsafe_gcs_hold_update()
 // failsafe is edge triggered, so it does not trigger again until the link has come back.
 bool Copter::failsafe_gcs_hold_mode_change_cancels(ModeReason reason) const
 {
-    // a) the GCS link is back: a later link loss triggers the GCS failsafe again
-    if (!failsafe.gcs) {
+    // b) the pilot changed mode on a healthy RC link
+    if ((reason == ModeReason::RC_COMMAND || reason == ModeReason::AUX_FUNCTION) && rc().has_valid_input()) {
         return true;
     }
 
-    // b) the pilot changed mode on a healthy RC link
-    if ((reason == ModeReason::RC_COMMAND || reason == ModeReason::AUX_FUNCTION) && rc().has_valid_input()) {
+    // any other change that leaves the vehicle in Brake (e.g. a battery, RC or fence failsafe
+    // selecting Brake) keeps the countdown: the vehicle is still holding and the RTL is still
+    // wanted. Cancelling here could leave the vehicle in Brake with no RTL, or let a flapping
+    // link restart the countdown.
+    if (flightmode->mode_number() == Mode::Number::BRAKE) {
+        return false;
+    }
+
+    // a) the GCS link is back: a later link loss triggers the GCS failsafe again
+    if (!failsafe.gcs) {
         return true;
     }
 
@@ -415,6 +427,12 @@ bool Copter::failsafe_gcs_hold_is_returning_or_landing() const
     case Mode::Number::LAND:
     case Mode::Number::AUTO_RTL:
         return true;
+#if MODE_AUTO_ENABLED
+    case Mode::Number::AUTO:
+        // a mission return-to-launch leg counts as returning
+        return mode_auto.mission.get_current_nav_id() == MAV_CMD_NAV_RETURN_TO_LAUNCH ||
+               flightmode->is_landing();
+#endif
     default:
         return flightmode->is_landing();
     }
