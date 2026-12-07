@@ -360,8 +360,9 @@ void Copter::failsafe_gcs_hold_update()
             gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: continuing return/landing");
             return;
         }
-        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: RTL");
         do_failsafe_action(FailsafeAction::RTL, ModeReason::GCS_FAILSAFE);
+        // report the mode actually entered: RTL falls back to LAND if it cannot start
+        gcs().send_text(MAV_SEVERITY_WARNING, "GCS Failsafe: %s", flightmode->name());
         return;
     }
 
