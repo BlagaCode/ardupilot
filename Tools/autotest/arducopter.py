@@ -12581,11 +12581,67 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         if home_distance > 5:
             raise NotAchievedException("Landed %.1fm from home" % home_distance)
 
+    def rtl_fixed_alt_check_sloped_return(self, expected_alt, level_dist, alt_tolerance=3, profile_tolerance=10,
+                                          level_margin=30, expect_heading=None, timeout=300):
+        '''called just after RTL starts above expected_alt and further than level_dist from home (RTL_FIX_DIST_M):
+        the vehicle must descend steadily on the way home, be at expected_alt level_dist from home, hold it
+        to home, then land at home. expect_heading (degrees) is checked half way down the slope'''
+        start = self.assert_receive_message('GLOBAL_POSITION_INT')
+        start_alt = start.relative_alt / 1000.0
+        start_dist = self.distance_to_home(use_cached_home=True)
+        if start_dist < level_dist + 2 * level_margin:
+            raise NotAchievedException("RTL started %.1fm from home, too close for a sloped return" % start_dist)
+        self.progress("Sloped return from %.1fm at %.1fm, level at %.1fm from %.0fm" %
+                      (start_dist, start_alt, expected_alt, level_dist))
+        mid_dist = (start_dist + level_dist) / 2
+        heading_checked = expect_heading is None
+        reached = False
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > timeout:
+                raise AutoTestTimeoutException("RTL did not get home")
+            m = self.assert_receive_message('GLOBAL_POSITION_INT')
+            alt = m.relative_alt / 1000.0
+            dist = self.distance_to_home(use_cached_home=True)
+            if dist < 5:
+                break
+            if alt > start_alt + alt_tolerance:
+                raise NotAchievedException("Climbed to %.1fm on a descending return" % alt)
+            if alt < expected_alt - alt_tolerance:
+                raise NotAchievedException("Altitude %.1fm %.1fm from home, below %.1fm" % (alt, dist, expected_alt))
+            if not reached and abs(alt - expected_alt) < 2:
+                self.progress("Reached %.1fm (alt=%.1fm) %.1fm from home" % (expected_alt, alt, dist))
+                reached = True
+            if dist > level_dist + level_margin:
+                # on the slope the altitude follows the straight line from the RTL start to the level-off point
+                if dist < start_dist - level_margin:
+                    profile_alt = expected_alt + (start_alt - expected_alt) * (dist - level_dist) / (start_dist - level_dist)
+                    if abs(alt - profile_alt) > profile_tolerance:
+                        raise NotAchievedException("Altitude %.1fm %.1fm from home, expected about %.1fm on the slope" %
+                                                   (alt, dist, profile_alt))
+                if not heading_checked and dist < mid_dist:
+                    heading = self.assert_receive_message('VFR_HUD').heading
+                    self.progress("Heading %u half way down the slope (alt=%.1fm), expected %u" %
+                                  (heading, alt, expect_heading))
+                    if abs(mavextra.wrap_180(heading - expect_heading)) > 20:
+                        raise NotAchievedException("Heading %u on the slope, expected %u" % (heading, expect_heading))
+                    heading_checked = True
+            elif dist < level_dist - level_margin and abs(alt - expected_alt) > alt_tolerance:
+                raise NotAchievedException("Altitude %.1fm %.1fm from home, expected %.1fm after levelling off" %
+                                           (alt, dist, expected_alt))
+        if not heading_checked:
+            raise NotAchievedException("Heading was not checked on the slope")
+        self.progress("Home at %.1fm, waiting for landing" % alt)
+        self.wait_disarmed(timeout=180)
+        home_distance = self.distance_to_home(use_cached_home=True)
+        if home_distance > 5:
+            raise NotAchievedException("Landed %.1fm from home" % home_distance)
+
     def rtl_fixed_alt_start(self, takeoff_alt, north):
         '''take off in Guided and fly north of the takeoff point (home) at takeoff_alt'''
         self.takeoff(takeoff_alt, mode='GUIDED')
         pos = self.assert_receive_message('LOCAL_POSITION_NED')
-        self.fly_guided_move_local(pos.x + north, pos.y, takeoff_alt)
+        self.fly_guided_move_local(pos.x + north, pos.y, takeoff_alt, timeout=200)
 
     def rtl_fixed_alt_wait_text_value(self, timeout=10):
         '''wait for the RTL_FIX_ALT_M text and return the altitude it reports'''
@@ -12777,11 +12833,16 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.wait_current_waypoint(2, timeout=120)
         self.wait_distance_to_home(min_home_distance, north, timeout=120)
 
-    def rtl_fixed_alt_expect_failsafe_rtl(self, expected_alt=60, max_move=10):
-        '''the failsafe must switch to RTL, which returns at expected_alt'''
+    def rtl_fixed_alt_expect_failsafe_rtl(self, expected_alt=60, max_move=10, level_dist=None):
+        '''the failsafe must switch to RTL, which returns at expected_alt;
+        with level_dist set, it must descend on the way home and level off level_dist from home'''
         self.wait_mode('RTL', timeout=60)
-        self.wait_statustext("RTL: fixed alt %u m" % expected_alt, check_context=True)
-        self.rtl_fixed_alt_check_return(expected_alt, max_move=max_move)
+        if level_dist is None:
+            self.wait_statustext("RTL: fixed alt %u m" % expected_alt, check_context=True)
+            self.rtl_fixed_alt_check_return(expected_alt, max_move=max_move)
+        else:
+            self.wait_statustext("RTL: fixed alt %u m, level %u m out" % (expected_alt, level_dist), check_context=True)
+            self.rtl_fixed_alt_check_sloped_return(expected_alt, level_dist)
 
     def RTLFixedAltRadioFailsafe(self):
         '''Test RTL_FIX_ALT_M when the radio failsafe starts RTL from manual and autopilot modes'''
@@ -12877,12 +12938,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_rc(3, 1000)
         self.reboot_sitl()
 
-        self.start_subtest("Battery failsafe in AUTO above the fixed altitude: descend, then return")
+        self.start_subtest("Battery failsafe in AUTO above the fixed altitude, beyond RTL_FIX_DIST_M: descend on the way home")
         self.context_clear_collection('STATUSTEXT')
-        self.rtl_fixed_alt_auto_start(90)
+        self.rtl_fixed_alt_auto_start(90, north=600, min_home_distance=300)
         self.set_parameter('SIM_BATT_VOLTAGE', 11.4)
         self.wait_statustext("Battery 1 is low", check_context=True, timeout=60)
-        self.rtl_fixed_alt_expect_failsafe_rtl(max_move=25)
+        self.rtl_fixed_alt_expect_failsafe_rtl(level_dist=200)
         self.set_parameter('SIM_BATT_VOLTAGE', 12.5)
         self.reboot_sitl()
 
@@ -12944,6 +13005,124 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                 self.set_heartbeat_rate(self.speedup)
                 self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
             self.progress("%s: passed" % title)
+        self.context_pop()
+
+    def RTLFixedAltSlope(self):
+        '''RTL_FIX_DIST_M: descend on the way home, heading per WP_YAW_BEHAVIOR, other distance, altitude fence'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.set_parameters({
+            'RTL_FIX_ALT_M': 60,
+            'WP_YAW_BEHAVIOR': 2,  # multicopter default: keep the heading during RTL
+        })
+
+        self.start_subtest("120m at 600m, WP_YAW_BEHAVIOR=2: descend on the way home, level 200m out, keep heading")
+        self.rtl_fixed_alt_start(120, 600)
+        heading = self.assert_receive_message('VFR_HUD').heading
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m, level 200 m out", check_context=True)
+        self.rtl_fixed_alt_check_sloped_return(60, 200, expect_heading=heading)
+
+        self.start_subtest("120m at 600m, WP_YAW_BEHAVIOR=1: face the direction of travel (home, south)")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_parameter('WP_YAW_BEHAVIOR', 1)
+        self.rtl_fixed_alt_start(120, 600)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m, level 200 m out", check_context=True)
+        self.rtl_fixed_alt_check_sloped_return(60, 200, expect_heading=180)
+        self.set_parameter('WP_YAW_BEHAVIOR', 2)
+
+        self.start_subtest("RTL_FIX_DIST_M=400, 120m at 800m: level 400m out")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_parameter('RTL_FIX_DIST_M', 400)
+        self.rtl_fixed_alt_start(120, 800)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m, level 400 m out", check_context=True)
+        self.rtl_fixed_alt_check_sloped_return(60, 400)
+        self.set_parameter('RTL_FIX_DIST_M', 200)
+
+        self.start_subtest("Max altitude fence 100m, 90m at 600m: descend on the way home, stay below the fence")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_parameters({
+            'FENCE_ENABLE': 1,
+            'FENCE_TYPE': 1,  # max altitude only
+            'FENCE_ALT_MAX': 100,
+            'FENCE_MARGIN': 2,
+            'FENCE_ACTION': 0,  # report only
+        })
+        self.rtl_fixed_alt_start(90, 600)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m, level 200 m out", check_context=True)
+        # also proves the vehicle never climbs above its 90m start, so stays below the fence
+        self.rtl_fixed_alt_check_sloped_return(60, 200)
+
+        self.context_pop()
+
+    def RTLFixedAltSlopeInPlace(self):
+        '''RTL_FIX_DIST_M: climb or descend in place inside the distance, when climbing, and with RTL_FIX_DIST_M=0'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.set_parameter('RTL_FIX_ALT_M', 60)
+
+        self.start_subtest("90m at 150m, inside RTL_FIX_DIST_M: descend in place, then return")
+        self.rtl_fixed_alt_start(90, 150)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m", check_context=True)
+        self.rtl_fixed_alt_check_return(60)
+        if self.statustext_in_collections("RTL: fixed alt 60 m, level"):
+            raise NotAchievedException("Sloped return inside RTL_FIX_DIST_M")
+
+        self.start_subtest("20m at 600m, below the fixed altitude: climb in place, then return")
+        self.context_clear_collection('STATUSTEXT')
+        self.rtl_fixed_alt_start(20, 600)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m", check_context=True)
+        self.rtl_fixed_alt_check_return(60)
+        if self.statustext_in_collections("RTL: fixed alt 60 m, level"):
+            raise NotAchievedException("Sloped return when climbing")
+
+        self.start_subtest("RTL_FIX_DIST_M=0, 120m at 600m: descend in place (r1 behaviour)")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_parameter('RTL_FIX_DIST_M', 0)
+        self.rtl_fixed_alt_start(120, 600)
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt 60 m", check_context=True)
+        self.rtl_fixed_alt_check_return(60)
+        if self.statustext_in_collections("RTL: fixed alt 60 m, level"):
+            raise NotAchievedException("Sloped return with RTL_FIX_DIST_M=0")
+
+        self.context_pop()
+
+    def RTLFixedAltSlopeFailsafe(self):
+        '''RTL_FIX_DIST_M: RC failsafe from AUTO and GCS failsafe from LOITER descend on the way home'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.set_parameters({
+            'RTL_FIX_ALT_M': 60,
+            'FS_THR_ENABLE': 1,  # RTL
+            'FS_GCS_ENABLE': 1,  # RTL
+            'FS_OPTIONS': 0,  # also RTL on GCS failsafe in pilot modes
+            'MAV_GCS_SYSID': self.mav.source_system,  # another GCS's heartbeats must not count
+        })
+
+        self.start_subtest("RC failsafe in AUTO at 120m, beyond 500m: descend on the way home")
+        self.rtl_fixed_alt_auto_start(120, north=600, min_home_distance=500)
+        self.set_parameter('SIM_RC_FAIL', 1)
+        self.wait_statustext("Radio Failsafe", check_context=True)
+        self.rtl_fixed_alt_expect_failsafe_rtl(level_dist=200)
+        self.set_parameter('SIM_RC_FAIL', 0)
+        self.wait_statustext("Radio Failsafe Cleared", check_context=True)
+
+        self.start_subtest("GCS failsafe in LOITER at 120m, 600m out: descend on the way home")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_rc(3, 1000)
+        self.rtl_fixed_alt_manual_start('LOITER', 120, north=600)
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe", check_context=True, timeout=30)
+        self.rtl_fixed_alt_expect_failsafe_rtl(level_dist=200)
+        self.set_heartbeat_rate(self.speedup)
+        self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+
         self.context_pop()
 
     def SMART_RTL(self):
@@ -17224,6 +17403,9 @@ return update, 1000
             self.RTLFixedAltGCSFailsafe,
             self.RTLFixedAltBatteryFailsafe,
             self.RTLFixedAltFailsafeMatrix,
+            self.RTLFixedAltSlope,
+            self.RTLFixedAltSlopeInPlace,
+            self.RTLFixedAltSlopeFailsafe,
             self.SMART_RTL,
             self.SMART_RTL_EnterLeave,
             self.SMART_RTL_Repeat,
