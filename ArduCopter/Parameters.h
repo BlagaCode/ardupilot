@@ -703,6 +703,10 @@ public:
     void *mode_poshold_ptr;
 #endif
 
+#if MODE_BRAKE_ENABLED
+    AP_Int16 fs_gcs_hold;
+#endif
+
 };
 
 extern const AP_Param::Info        var_info[];
