@@ -291,6 +291,12 @@ bool AP_Arming_Copter::parameter_checks(bool display_failure)
                 break;
             }
         }
+
+        const char *rtl_fix_alt_conflict = copter.mode_rtl.fixed_alt_conflict();
+        if (rtl_fix_alt_conflict != nullptr) {
+            check_failed(Check::PARAMETERS, display_failure, "RTL_FIX_ALT_M: %s", rtl_fix_alt_conflict);
+            return false;
+        }
 #endif
 
         // check adsb avoidance failsafe

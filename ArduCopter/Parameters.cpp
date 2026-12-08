@@ -1121,6 +1121,24 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @Group: RTL_
     // @Path: mode_rtl.cpp
     AP_SUBGROUPPTR(mode_rtl_ptr, "RTL_", 14, ParametersG2, ModeRTL),
+
+    // @Param: RTL_FIX_ALT_M
+    // @DisplayName: RTL fixed altitude
+    // @Description: Fixed RTL altitude above home. 0 disables. Otherwise RTL climbs or descends to this altitude (see RTL_FIX_DIST_M) and returns at it, instead of using RTL_ALT_M as a minimum. Values between 0 and 50 are used as 50, values above 120 as 120. RTL_CONE_SLOPE limits climbing close to home, and the altitude fences still apply. Cannot be used with rally points or with RTL_ALT_TYPE=1: arming is refused, and in flight RTL uses its normal altitude rules. The vehicle can descend towards higher terrain or obstacles below it.
+    // @Units: m
+    // @Range: 50 120
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("RTL_FIX_ALT_M", 51, ParametersG2, rtl_fix_alt_m, 0),
+
+    // @Param: RTL_FIX_DIST_M
+    // @DisplayName: RTL fixed altitude level-off distance
+    // @Description: Used with RTL_FIX_ALT_M. When RTL starts above the fixed altitude and further than this distance from home, the vehicle descends while flying home and reaches the fixed altitude this distance before home. Closer to home it descends at its stopping point first. 0 always descends at the stopping point. Climbs always happen at the stopping point. The heading follows WP_YAW_BEHAVIOR; set it to 1 to face the direction of travel.
+    // @Units: m
+    // @Range: 0 1000
+    // @Increment: 10
+    // @User: Advanced
+    AP_GROUPINFO("RTL_FIX_DIST_M", 52, ParametersG2, rtl_fix_dist_m, 200),
 #endif
 
     // @Group: LAND_
