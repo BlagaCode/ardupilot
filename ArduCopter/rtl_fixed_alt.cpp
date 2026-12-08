@@ -32,6 +32,7 @@ const char *ModeRTL::fixed_alt_conflict() const
 // returns false if RTL_FIX_ALT_M is not set or cannot be used, then the normal RTL altitude rules apply
 bool ModeRTL::compute_fixed_alt_target(float curr_alt_m)
 {
+    fixed_alt_active = false;
     if (!is_positive(copter.g2.rtl_fix_alt_m.get())) {
         return false;
     }
@@ -71,8 +72,37 @@ bool ModeRTL::compute_fixed_alt_target(float curr_alt_m)
     }
 #endif
 
-    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "RTL: fixed alt %.0f m", rtl_path.return_target.alt * 0.01f);
+    fixed_alt_active = true;
     return true;
+}
+
+// with RTL_FIX_ALT_M active, descend on the way home when further than RTL_FIX_DIST_M from home,
+// by moving the climb target to RTL_FIX_DIST_M before home, and report the fixed altitude
+// must be called after build_path has set the climb target
+void ModeRTL::fixed_alt_update_climb_target()
+{
+    fixed_alt_sloped = false;
+    if (!fixed_alt_active) {
+        return;
+    }
+
+    const float level_dist_m = copter.g2.rtl_fix_dist_m.get();
+    float origin_alt_m;
+    float target_alt_m;
+    if (is_positive(level_dist_m) &&
+        rtl_path.origin_point.get_alt_m(Location::AltFrame::ABOVE_HOME, origin_alt_m) &&
+        rtl_path.climb_target.get_alt_m(Location::AltFrame::ABOVE_HOME, target_alt_m) &&
+        (target_alt_m < origin_alt_m) &&
+        (rtl_path.return_target.get_distance(rtl_path.origin_point) > level_dist_m)) {
+        // level-off point: on the line from home to the stopping point, level_dist_m from home, at the fixed altitude
+        rtl_path.climb_target = rtl_path.return_target;
+        rtl_path.climb_target.offset_bearing(degrees(rtl_path.return_target.get_bearing(rtl_path.origin_point)), level_dist_m);
+        fixed_alt_sloped = true;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "RTL: fixed alt %.0f m, level %.0f m out", rtl_path.return_target.alt * 0.01f, level_dist_m);
+        return;
+    }
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "RTL: fixed alt %.0f m", rtl_path.return_target.alt * 0.01f);
 }
 
 #endif  // MODE_RTL_ENABLED
