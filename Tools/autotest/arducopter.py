@@ -12888,6 +12888,64 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
 
         self.context_pop()
 
+    def RTLFixedAltFailsafeMatrix(self):
+        '''RTL_FIX_ALT_M: RC and GCS failsafe from Guided and pilot modes, climbing and descending, in one session'''
+        # one simulator session for all cases (no reboot), so a GCS can watch the whole run on SERIAL1
+        fixed_alt = 60
+        # (failsafe, mode, start altitude, metres north, metres east)
+        cases = [
+            ('RC', 'GUIDED', 90, 120, 0),
+            ('RC', 'GUIDED', 20, 0, 120),
+            ('RC', 'STABILIZE', 90, -120, 0),
+            ('RC', 'ALT_HOLD', 20, 0, -120),
+            ('GCS', 'GUIDED', 20, 120, 0),
+            ('GCS', 'GUIDED', 90, 0, 120),
+            ('GCS', 'LOITER', 90, -120, 0),
+            ('GCS', 'STABILIZE', 20, 0, -120),
+        ]
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.set_parameters({
+            'RTL_FIX_ALT_M': fixed_alt,
+            'FS_THR_ENABLE': 1,  # RTL
+            'FS_GCS_ENABLE': 1,  # RTL
+            'FS_OPTIONS': 0,  # also RTL on GCS failsafe in pilot modes
+            'MAV_GCS_SYSID': self.mav.source_system,  # another GCS's heartbeats must not count
+        })
+        for n, (failsafe, mode, start_alt, north, east) in enumerate(cases, 1):
+            direction = "descend" if start_alt > fixed_alt else "climb"
+            title = "Case %u/%u: %s failsafe in %s at %um: %s to %um, then return" % (
+                n, len(cases), failsafe, mode, start_alt, direction, fixed_alt)
+            self.start_subtest(title)
+            self.send_statustext(title)
+            self.context_clear_collection('STATUSTEXT')
+
+            self.set_rc(3, 1000)
+            self.takeoff(start_alt, mode='GUIDED')
+            pos = self.assert_receive_message('LOCAL_POSITION_NED')
+            self.fly_guided_move_local(pos.x + north, pos.y + east, start_alt)
+            if mode != 'GUIDED':
+                self.set_rc_from_map({1: 1500, 2: 1500, 3: 1500, 4: 1500})
+                self.change_mode(mode)
+                self.delay_sim_time(5, reason="settle in %s" % mode)
+
+            if failsafe == 'RC':
+                self.set_parameter('SIM_RC_FAIL', 1)
+                self.wait_statustext("Radio Failsafe", check_context=True)
+            else:
+                self.set_heartbeat_rate(0)
+                self.wait_statustext("GCS Failsafe", check_context=True, timeout=30)
+            self.rtl_fixed_alt_expect_failsafe_rtl(fixed_alt)
+
+            if failsafe == 'RC':
+                self.set_parameter('SIM_RC_FAIL', 0)
+                self.wait_statustext("Radio Failsafe Cleared", check_context=True)
+            else:
+                self.set_heartbeat_rate(self.speedup)
+                self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+            self.progress("%s: passed" % title)
+        self.context_pop()
+
     def SMART_RTL(self):
         '''Check SMART_RTL'''
         self.progress("arm the vehicle and takeoff in Guided")
@@ -17165,6 +17223,7 @@ return update, 1000
             self.RTLFixedAltRadioFailsafe,
             self.RTLFixedAltGCSFailsafe,
             self.RTLFixedAltBatteryFailsafe,
+            self.RTLFixedAltFailsafeMatrix,
             self.SMART_RTL,
             self.SMART_RTL_EnterLeave,
             self.SMART_RTL_Repeat,
