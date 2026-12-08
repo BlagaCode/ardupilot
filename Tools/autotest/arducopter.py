@@ -17098,6 +17098,80 @@ RTL_ALT_M 111
         self.change_mode('LOITER')
         self.do_RTL()
 
+    # Combined tests (branch test/integration): each needs several features and
+    # uses their test helpers; the IDs are registered in the notes' integration-tests/
+
+    def ITestGCSHoldFixedAltRTL(self):
+        '''ITEST-001: FS_GCS_HOLD Brake hold, then the hold's RTL returns at RTL_FIX_ALT_M'''
+        fixed_alt = 60
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.gcs_hold_setup()
+        self.set_parameter('RTL_FIX_ALT_M', fixed_alt)
+        for start_alt in 90, 20:
+            direction = "descend" if start_alt > fixed_alt else "climb"
+            self.start_subtest("GCS link lost at %um: Brake hold, then RTL to %s to %um" %
+                               (start_alt, direction, fixed_alt))
+            self.context_clear_collection('STATUSTEXT')
+            self.set_rc(3, 1000)
+            self.rtl_fixed_alt_start(start_alt, 120)
+            t0 = self.gcs_hold_lose_link()
+
+            # the hold keeps the altitude: the fixed altitude only applies once RTL starts
+            self.progress("Ensuring Brake at %um during the hold" % start_alt)
+            while self.get_sim_time_cached() - t0 < self.GCS_HOLD_S - 5:
+                m = self.assert_receive_message('GLOBAL_POSITION_INT')
+                alt = m.relative_alt / 1000.0  # mm -> m
+                if self.mav.flightmode != 'BRAKE':
+                    raise NotAchievedException("Left Brake during the hold (%s)" % self.mav.flightmode)
+                if abs(alt - start_alt) > 3:
+                    raise NotAchievedException("Altitude %.1fm during the hold, expected %um" % (alt, start_alt))
+            if self.statustext_in_collections("RTL: fixed alt"):
+                raise NotAchievedException("Fixed altitude RTL before the hold ended")
+
+            self.gcs_hold_assert_rtl_at_deadline(t0)
+            self.wait_statustext("RTL: fixed alt %u m" % fixed_alt, check_context=True)
+            self.rtl_fixed_alt_check_return(fixed_alt)
+            self.gcs_hold_restore_link()
+            self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+        self.context_pop()
+
+    def ITestGCSFailsafeDuringFixedAltRTL(self):
+        '''ITEST-002: GCS failsafe during a fixed-altitude RTL: no FS_GCS_HOLD hold, RTL continues unchanged'''
+        fixed_alt = 60
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.gcs_hold_setup()
+        self.set_parameter('RTL_FIX_ALT_M', fixed_alt)
+        self.rtl_fixed_alt_start(90, 120)
+
+        modes_seen = set()
+
+        def record_mode(mav, m):
+            if m.get_type() == 'HEARTBEAT' and m.get_srcSystem() == self.sysid_thismav():
+                modes_seen.add(self.mav.flightmode)
+        self.install_message_hook_context(record_mode)
+
+        self.change_mode('RTL')
+        self.wait_statustext("RTL: fixed alt %u m" % fixed_alt, check_context=True)
+        # lose the link while RTL is still descending to the fixed altitude
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe", check_context=True, timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10)
+        self.rtl_fixed_alt_check_return(fixed_alt)
+
+        if 'BRAKE' in modes_seen:
+            raise NotAchievedException("Brake hold during a running RTL (modes %s)" % str(modes_seen))
+        if self.statustext_in_collections("RTL in"):
+            raise NotAchievedException("FS_GCS_HOLD countdown during a running RTL")
+        fixed_alt_texts = [m for m in self.context_collection('STATUSTEXT') if "RTL: fixed alt" in m.text]
+        if len(fixed_alt_texts) != 1:
+            raise NotAchievedException("RTL altitude computed %u times, expected once" % len(fixed_alt_texts))
+        self.progress("Modes seen: %s" % str(sorted(modes_seen)))
+
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+        self.context_pop()
+
     def ModeAllowsEntryWhenNoPilotInput(self):
         '''test we can't enter modes when no RC input'''
         self.upload_simple_relhome_mission([
@@ -17982,6 +18056,8 @@ return update, 1000
             self.PLDNoParameters,
             self.PeriphMultiUARTTunnel,
             self.EKF3SRCPerCore,
+            self.ITestGCSHoldFixedAltRTL,
+            self.ITestGCSFailsafeDuringFixedAltRTL,
         ])
         return ret
 
