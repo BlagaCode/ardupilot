@@ -538,6 +538,11 @@ void ModeRTL::compute_return_target()
         }
     }
 
+    // RTL_FIX_ALT_M replaces the altitude rules below, including the no-descent rule
+    if (compute_fixed_alt_target(curr_alt_m)) {
+        return;
+    }
+
     // set new target altitude to return target altitude
     // Note: this is alt-above-home or terrain-alt depending upon rtl_alt_type
     // Note: ignore negative altitudes which could happen if user enters negative altitude for rally point or terrain is higher at rally point compared to home

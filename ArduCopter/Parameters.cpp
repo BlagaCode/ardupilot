@@ -1121,6 +1121,15 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
     // @Group: RTL_
     // @Path: mode_rtl.cpp
     AP_SUBGROUPPTR(mode_rtl_ptr, "RTL_", 14, ParametersG2, ModeRTL),
+
+    // @Param: RTL_FIX_ALT_M
+    // @DisplayName: RTL fixed altitude
+    // @Description: Fixed RTL altitude above home. 0 disables. Otherwise RTL climbs or descends at its stopping point to this altitude before returning, instead of using RTL_ALT_M as a minimum. Values between 0 and 50 are used as 50, values above 120 as 120. RTL_CONE_SLOPE limits climbing close to home, and the altitude fences still apply. Cannot be used with rally points or with RTL_ALT_TYPE=1: arming is refused, and in flight RTL uses its normal altitude rules. The vehicle can descend towards higher terrain or obstacles below it.
+    // @Units: m
+    // @Range: 50 120
+    // @Increment: 1
+    // @User: Advanced
+    AP_GROUPINFO("RTL_FIX_ALT_M", 51, ParametersG2, rtl_fix_alt_m, 0),
 #endif
 
     // @Group: LAND_

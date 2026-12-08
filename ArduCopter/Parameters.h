@@ -695,6 +695,7 @@ public:
 
 #if MODE_RTL_ENABLED
     void *mode_rtl_ptr;
+    AP_Float rtl_fix_alt_m;
 #endif
 
     void *mode_land_ptr;
