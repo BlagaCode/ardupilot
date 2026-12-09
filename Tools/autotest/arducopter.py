@@ -16142,6 +16142,407 @@ RTL_ALT_M 111
         self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
         self.context_pop()
 
+    def ITestFailsafeHoldSlopeMatrix(self):
+        '''ITEST-003: failsafes from different modes with FS_GCS_HOLD and RTL_FIX_DIST_M, incl. flapping links'''
+        # one simulator session for all cases (no reboot), so a GCS can watch the whole run on SERIAL1
+        fixed_alt = 60
+        level_dist = 200
+        hold = self.GCS_HOLD_S
+        good_period = 2 * self.GCS_HOLD_FS_TIMEOUT_S
+        level_text = "RTL: fixed alt %u m, level %u m out" % (fixed_alt, level_dist)
+        modes = []
+        flappers = []
+
+        def record_modes(mav, m):
+            '''record the vehicle's mode sequence'''
+            if (m.get_type() != 'HEARTBEAT' or m.get_srcSystem() != self.sysid_thismav() or
+                    m.type == mavutil.mavlink.MAV_TYPE_GCS):
+                return
+            mode = mavutil.mode_string_v10(m)
+            if not modes or modes[-1] != mode:
+                modes.append(mode)
+
+        def assert_modes(expected):
+            self.progress("Modes: %s" % " -> ".join(modes))
+            if modes != expected:
+                raise NotAchievedException("Modes %s, expected %s" % (modes, expected))
+
+        def count_texts(text):
+            return len([m for m in self.context_collection('STATUSTEXT') if text in m.text])
+
+        def count_exact_texts(text):
+            return len([m for m in self.context_collection('STATUSTEXT') if m.text == text])
+
+        def assert_no_text(text, what):
+            if count_texts(text) != 0:
+                raise NotAchievedException(what)
+
+        def set_gcs_link(up):
+            self.set_heartbeat_rate(self.speedup if up else 0)
+
+        def set_rc_link(up):
+            self.set_parameter('SIM_RC_FAIL', 0 if up else 1)
+
+        def start_flapping(link, on_s, off_s):
+            '''switch the GCS or RC link on for on_s, then off for off_s, repeatedly (simulated time)'''
+            state = {'t0': None, 'up': None}
+
+            def flap(mav, m):
+                if m.get_type() != 'SYSTEM_TIME':
+                    return
+                t = m.time_boot_ms * 0.001
+                if state['t0'] is None:
+                    state['t0'] = t
+                up = (t - state['t0']) % (on_s + off_s) < on_s
+                if up == state['up']:
+                    return
+                state['up'] = up
+                self.progress("%s link %s (flapping %.1fs on / %.1fs off)" % (link, "up" if up else "down", on_s, off_s))
+                if link == 'GCS':
+                    self.set_heartbeat_rate(self.speedup if up else 0)
+                else:
+                    self.send_set_parameter_direct('SIM_RC_FAIL', 0 if up else 1)
+            self.install_message_hook(flap)
+            flappers.append(flap)
+
+        def stop_flapping():
+            for flap in flappers:
+                self.remove_message_hook(flap)
+            flappers.clear()
+
+        def start_case(name, text, mode, alt, north, east):
+            '''take off, fly to the start point in Guided, then 5s in mode; returns the heading towards home'''
+            self.start_subtest("%s: %s" % (name, text))
+            self.send_statustext("ITEST-003 %s" % name)
+            self.context_clear_collection('STATUSTEXT')
+            self.set_rc_from_map({1: 1500, 2: 1500, 3: 1000, 4: 1500})
+            self.takeoff(alt, mode='GUIDED')
+            pos = self.assert_receive_message('LOCAL_POSITION_NED')
+            self.fly_guided_move_local(pos.x + north, pos.y + east, alt, timeout=200)
+            if mode != 'GUIDED':
+                self.set_rc_from_map({1: 1500, 2: 1500, 3: 1500, 4: 1500})
+                self.change_mode(mode)
+                self.delay_sim_time(5, reason="5s in %s before the failsafe" % mode)
+            modes[:] = [mode]
+            return math.degrees(math.atan2(-east, -north)) % 360
+
+        def end_case(name):
+            stop_flapping()
+            set_gcs_link(True)
+            set_rc_link(True)
+            self.delay_sim_time(5, reason="links back to normal")
+            self.progress("%s: passed" % name)
+
+        def check_hold(t0, seconds):
+            '''Brake keeps altitude (3m) and position (3m after the first 5s) until seconds after t0'''
+            start = self.assert_receive_message('GLOBAL_POSITION_INT')
+            ref = None
+            while self.get_sim_time_cached() - t0 < seconds:
+                m = self.assert_receive_message('GLOBAL_POSITION_INT')
+                if self.mav.flightmode != 'BRAKE':
+                    raise NotAchievedException("Left Brake during the hold (%s)" % self.mav.flightmode)
+                if abs(m.relative_alt - start.relative_alt) > 3000:
+                    raise NotAchievedException("Altitude %.1fm in Brake, expected %.1fm" %
+                                               (m.relative_alt * 0.001, start.relative_alt * 0.001))
+                if self.get_sim_time_cached() - t0 > 5:
+                    if ref is None:
+                        ref = m
+                    elif self.get_distance_int(ref, m) > 3:
+                        raise NotAchievedException("Moved %.1fm in Brake" % self.get_distance_int(ref, m))
+            self.progress("Brake held %.0fs after the hold started" % seconds)
+
+        def sloped_return(heading):
+            self.wait_statustext(level_text, check_context=True)
+            self.rtl_fixed_alt_check_sloped_return(fixed_alt, level_dist, expect_heading=heading)
+            if count_texts("RTL: fixed alt") != 1:
+                raise NotAchievedException("RTL path computed %u times, expected once" % count_texts("RTL: fixed alt"))
+
+        def in_place_return():
+            self.wait_statustext("RTL: fixed alt %u m" % fixed_alt, check_context=True)
+            assert_no_text(", level", "Sloped return where an in-place climb or descent was expected")
+            self.rtl_fixed_alt_check_return(fixed_alt)
+
+        def hold_then_rtl(t0):
+            check_hold(t0, hold - 5)
+            self.gcs_hold_assert_rtl_at_deadline(t0)
+
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.context_set_message_rate_hz('SYSTEM_TIME', 10)  # heartbeats follow SYSTEM_TIME: 0.1s flapping steps
+        self.install_message_hook_context(record_modes)
+        self.gcs_hold_setup()
+        self.gcs_hold_batt_failsafe_init()
+        self.set_parameters({
+            'RTL_FIX_ALT_M': fixed_alt,
+            'RTL_FIX_DIST_M': level_dist,
+            'WP_YAW_BEHAVIOR': 1,  # face the direction of travel, also during RTL
+            'FS_THR_ENABLE': 1,  # RTL
+        })
+
+        # A: GCS link lost: Brake hold, then fixed-altitude RTL
+        for (name, mode, north, east) in [
+                ('A1', 'GUIDED', 300, 0),
+                ('A2', 'LOITER', 0, 300),
+                ('A3', 'STABILIZE', -300, 0)]:
+            heading = start_case(name, "GCS lost in %s at 120m, 300m out: hold, then sloped RTL" % mode,
+                                 mode, 120, north, east)
+            hold_then_rtl(self.gcs_hold_lose_link())
+            sloped_return(heading)
+            assert_modes([mode, 'BRAKE', 'RTL'])
+            end_case(name)
+
+        start_case('A4', "GCS lost in ALT_HOLD at 90m, 150m out: hold, then RTL descends in place",
+                   'ALT_HOLD', 90, 0, -150)
+        hold_then_rtl(self.gcs_hold_lose_link())
+        in_place_return()
+        assert_modes(['ALT_HOLD', 'BRAKE', 'RTL'])
+        end_case('A4')
+
+        start_case('A5', "GCS lost in LOITER at 20m, 300m out: hold, then RTL climbs in place",
+                   'LOITER', 20, 300, 0)
+        hold_then_rtl(self.gcs_hold_lose_link())
+        in_place_return()
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('A5')
+
+        self.start_subtest("A6: GCS lost in AUTO at 120m, beyond 250m: hold, then sloped RTL")
+        self.send_statustext("ITEST-003 A6")
+        self.context_clear_collection('STATUSTEXT')
+        self.set_rc_from_map({1: 1500, 2: 1500, 3: 1000, 4: 1500})
+        self.rtl_fixed_alt_auto_start(120, north=300, min_home_distance=250)
+        modes[:] = ['AUTO']
+        hold_then_rtl(self.gcs_hold_lose_link())
+        sloped_return(180)
+        assert_modes(['AUTO', 'BRAKE', 'RTL'])
+        end_case('A6')
+
+        # B: RC link lost: no hold
+        for (name, mode, north, east) in [
+                ('B1', 'GUIDED', 0, 300),
+                ('B2', 'STABILIZE', 0, -300)]:
+            heading = start_case(name, "RC lost in %s at 120m, 300m out: sloped RTL at once" % mode,
+                                 mode, 120, north, east)
+            set_rc_link(False)
+            self.wait_statustext("Radio Failsafe", check_context=True)
+            self.wait_mode('RTL', timeout=10)
+            sloped_return(heading)
+            assert_no_text("Brake, RTL in", "Brake hold on an RC failsafe")
+            assert_modes([mode, 'RTL'])
+            end_case(name)
+
+        # C: interactions
+        heading = start_case('C1', "GCS lost in LOITER, RC lost during the hold: hold cancelled, RTL",
+                             'LOITER', 120, 300, 0)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 10)
+        set_rc_link(False)
+        self.wait_mode('RTL', timeout=10)
+        self.wait_statustext("GCS Failsafe: hold cancelled", check_context=True)
+        self.progress("RTL %.1fs after the hold started" % (self.get_sim_time() - t0))
+        sloped_return(heading)
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('C1')
+
+        heading = start_case('C2', "RC and GCS lost together in ALT_HOLD: RTL at once, no hold",
+                             'ALT_HOLD', 120, -300, 0)
+        set_rc_link(False)
+        set_gcs_link(False)
+        self.wait_statustext("Radio Failsafe", check_context=True)
+        self.wait_mode('RTL', timeout=10)
+        self.wait_statustext("GCS Failsafe", check_context=True, timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10)
+        sloped_return(heading)
+        assert_no_text("Brake, RTL in", "Brake hold during an RC failsafe RTL")
+        assert_modes(['ALT_HOLD', 'RTL'])
+        end_case('C2')
+
+        heading = start_case('C3', "RTL commanded, GCS lost half way down the slope: RTL unchanged",
+                             'GUIDED', 120, 0, 300)
+        lost = {'done': False}
+        home = self.poll_home_position()
+
+        def lose_gcs_at_250m(mav, m):
+            # no message reads in here: a hook must not receive messages itself
+            if m.get_type() == 'GLOBAL_POSITION_INT' and not lost['done']:
+                if self.get_distance_int(home, m) < 250:
+                    self.progress("GCS link lost half way down the slope")
+                    self.set_heartbeat_rate(0)
+                    lost['done'] = True
+        self.install_message_hook(lose_gcs_at_250m)
+        self.change_mode('RTL')
+        sloped_return(heading)
+        self.wait_statustext("GCS Failsafe", check_context=True)
+        assert_no_text("Brake, RTL in", "Brake hold during a running RTL")
+        assert_modes(['GUIDED', 'RTL'])
+        self.remove_message_hook(lose_gcs_at_250m)
+        end_case('C3')
+
+        heading = start_case('C4', "GCS lost in GUIDED, link back and good: stays in Brake; lost again: new hold",
+                             'GUIDED', 120, 0, -300)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 10)
+        set_gcs_link(True)
+        self.wait_statustext("GCS link back, RTL in", check_context=True, timeout=10)
+        self.wait_statustext("GCS link good", check_context=True, timeout=good_period + 5)
+        check_hold(t0, hold + 5)  # past the original deadline: no RTL
+        t1 = self.gcs_hold_lose_link()
+        hold_then_rtl(t1)
+        sloped_return(heading)
+        assert_modes(['GUIDED', 'BRAKE', 'RTL'])
+        end_case('C4')
+
+        heading = start_case('C5', "GCS lost in LOITER, link back 2s then lost: original deadline kept",
+                             'LOITER', 120, 300, 0)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 10)
+        set_gcs_link(True)
+        self.wait_statustext("GCS link back, RTL in", check_context=True, timeout=10)
+        self.delay_sim_time(2, reason="link up for less than the good period")
+        set_gcs_link(False)
+        self.wait_statustext("GCS Failsafe: RTL in", check_context=True, timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10)
+        hold_then_rtl(t0)
+        sloped_return(heading)
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('C5')
+
+        heading = start_case('C6', "GCS lost in LOITER, RC mode switch to LOITER: hold cancelled",
+                             'LOITER', 120, 0, 300)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 5)
+        self.set_rc(5, 1650)  # FLTMODE5 = LOITER
+        self.wait_mode('LOITER', timeout=10)
+        self.wait_statustext("GCS Failsafe: hold cancelled", check_context=True)
+        self.gcs_hold_assert_mode_for('LOITER', max(0, t0 + hold + 5 - self.get_sim_time()))
+        set_gcs_link(True)
+        self.wait_statustext("GCS Failsafe Cleared", check_context=True, timeout=60)
+        # put the mode switch back to its default position without leaving LOITER
+        self.set_parameter("FLTMODE6", 5)
+        self.set_rc(5, 1800)
+        self.change_mode('RTL')
+        sloped_return(heading)
+        assert_modes(['LOITER', 'BRAKE', 'LOITER', 'RTL'])
+        end_case('C6')
+
+        # D: flapping links
+        heading = start_case('D1', "GCS lost in LOITER, slow flap 2s on / 5s off: deadline kept",
+                             'LOITER', 120, 300, 0)
+        t0 = self.gcs_hold_lose_link()
+        start_flapping('GCS', 2, 5)
+        hold_then_rtl(t0)
+        self.progress("'GCS link back' %u times, 'GCS Failsafe: RTL in' %u times during the hold" %
+                      (count_texts("GCS link back"), count_texts("GCS Failsafe: RTL in")))
+        if count_texts("GCS link back") < 2:
+            raise NotAchievedException("Link did not flap during the hold")
+        sloped_return(heading)
+        if count_texts("Brake, RTL in") != 1:
+            raise NotAchievedException("%u holds, expected 1" % count_texts("Brake, RTL in"))
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('D1')
+
+        heading = start_case('D2', "GCS lost in GUIDED, fast flap 1s on / 1.5s off: link good, stays in Brake",
+                             'GUIDED', 120, 0, 300)
+        t0 = self.gcs_hold_lose_link()
+        start_flapping('GCS', 1, 1.5)
+        self.wait_statustext("GCS link good", check_context=True, timeout=good_period + 10)
+        check_hold(t0, hold + 5)  # past the original deadline: no RTL
+        stop_flapping()
+        set_gcs_link(True)
+        t1 = self.gcs_hold_lose_link()
+        hold_then_rtl(t1)
+        sloped_return(heading)
+        assert_modes(['GUIDED', 'BRAKE', 'RTL'])
+        end_case('D2')
+
+        heading = start_case('D3', "Link good in Brake, then 2.5s gaps for 30s: nothing happens (KI-7)",
+                             'LOITER', 120, -300, 0)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 5)
+        set_gcs_link(True)
+        self.wait_statustext("GCS link good", check_context=True, timeout=good_period + 10)
+        holds = count_texts("Brake, RTL in")
+        start_flapping('GCS', 1, 2.5)
+        check_hold(self.get_sim_time(), 30)
+        stop_flapping()
+        set_gcs_link(True)
+        if count_texts("Brake, RTL in") != holds or count_exact_texts("GCS Failsafe: RTL") != 0:
+            raise NotAchievedException("2.5s gaps after link good started a hold or an RTL")
+        t1 = self.gcs_hold_lose_link()
+        hold_then_rtl(t1)
+        sloped_return(heading)
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('D3')
+
+        heading = start_case('D4', "2.5s gaps in LOITER before any failsafe: no failsafe",
+                             'LOITER', 120, 0, -300)
+        start_flapping('GCS', 1, 2.5)
+        self.gcs_hold_assert_mode_for('LOITER', 30)
+        stop_flapping()
+        set_gcs_link(True)
+        assert_no_text("GCS Failsafe", "GCS failsafe with 2.5s gaps")
+        self.change_mode('RTL')
+        sloped_return(heading)
+        assert_modes(['LOITER', 'RTL'])
+        end_case('D4')
+
+        heading = start_case('D5', "RTL commanded, GCS flap 4s on / 5s off: no hold, RTL not restarted",
+                             'GUIDED', 120, 300, 0)
+        self.change_mode('RTL')
+        start_flapping('GCS', 4, 5)
+        sloped_return(heading)
+        if count_texts("GCS Failsafe") == 0:
+            raise NotAchievedException("Link did not flap during RTL")
+        assert_no_text("Brake, RTL in", "Brake hold during a running RTL")
+        assert_modes(['GUIDED', 'RTL'])
+        end_case('D5')
+
+        heading = start_case('D6', "RC lost in GUIDED, then RC flap 3s on / 5s off: RTL not restarted",
+                             'GUIDED', 120, 0, 300)
+        set_rc_link(False)
+        self.wait_statustext("Radio Failsafe", check_context=True)
+        self.wait_mode('RTL', timeout=10)
+        start_flapping('RC', 3, 5)
+        sloped_return(heading)
+        if count_texts("Radio Failsafe Cleared") == 0:
+            raise NotAchievedException("RC link did not flap during RTL")
+        assert_modes(['GUIDED', 'RTL'])
+        end_case('D6')
+
+        heading = start_case('D7', "GCS lost in LOITER, RC lost during the hold, both flapping: RTL unchanged",
+                             'LOITER', 120, -300, 0)
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 10)
+        set_rc_link(False)
+        self.wait_mode('RTL', timeout=10)
+        self.wait_statustext("GCS Failsafe: hold cancelled", check_context=True)
+        start_flapping('GCS', 4, 5)
+        self.delay_sim_time(2, reason="flap the two links out of step")
+        start_flapping('RC', 3, 5)
+        sloped_return(heading)
+        if count_exact_texts("GCS Failsafe: RTL") != 0:
+            raise NotAchievedException("Deadline RTL after the hold was cancelled")
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        end_case('D7')
+
+        # C7 last: battery failsafe during the hold
+        heading = start_case('C7', "GCS lost in LOITER, battery low (RTL) during the hold: hold cancelled",
+                             'LOITER', 120, -300, 0)
+        self.set_parameter("BATT_FS_LOW_ACT", 2)  # RTL
+        t0 = self.gcs_hold_lose_link()
+        check_hold(t0, 3)
+        self.set_parameter("SIM_BATT_VOLTAGE", 11.4)
+        self.wait_statustext("Battery 1 is low", check_context=True, timeout=hold)
+        self.wait_mode('RTL', timeout=5)
+        self.wait_statustext("GCS Failsafe: hold cancelled", check_context=True, timeout=5)
+        self.progress("RTL %.1fs after the hold started" % (self.get_sim_time() - t0))
+        sloped_return(heading)
+        assert_modes(['LOITER', 'BRAKE', 'RTL'])
+        self.set_parameter("SIM_BATT_VOLTAGE", 12.5)
+        self.gcs_hold_clear_battery_failsafe()
+        end_case('C7')
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
     def ModeAllowsEntryWhenNoPilotInput(self):
         '''test we can't enter modes when no RC input'''
         self.upload_simple_relhome_mission([
@@ -17020,6 +17421,7 @@ return update, 1000
             self.EKF3SRCPerCore,
             self.ITestGCSHoldFixedAltRTL,
             self.ITestGCSFailsafeDuringFixedAltRTL,
+            self.ITestFailsafeHoldSlopeMatrix,
         ])
         return ret
 
