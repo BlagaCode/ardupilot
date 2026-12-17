@@ -1334,6 +1334,635 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.set_parameter('FS_OPTIONS', 0)
         self.progress("All GCS failsafe tests complete")
 
+    # FS_GCS_HOLD test settings and helpers
+    GCS_HOLD_S = 30
+    GCS_HOLD_FS_TIMEOUT_S = 3
+
+    def gcs_hold_setup(self, hold=None):
+        '''GCS failsafe RTL with a Brake hold; the test harness is the GCS'''
+        self.set_parameter("MAV_GCS_SYSID", self.mav.source_system)
+        self.setGCSfailsafe(1)
+        self.set_parameters({
+            "FS_OPTIONS": 0,
+            "FS_GCS_TIMEOUT": self.GCS_HOLD_FS_TIMEOUT_S,
+            "FS_GCS_HOLD": self.GCS_HOLD_S if hold is None else hold,
+        })
+
+    def gcs_hold_assert_mode_for(self, mode, seconds):
+        '''fail if the mode is anything but mode for seconds'''
+        self.progress("Ensuring mode %s for %.0fs" % (mode, seconds))
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < seconds:
+            if not self.mode_is(mode, drain_mav=False):
+                raise NotAchievedException("Expected mode %s, got %s" % (mode, self.mav.flightmode))
+
+    def gcs_hold_lose_link(self):
+        '''stop GCS heartbeats and wait for the hold; returns the hold start time'''
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe: Brake, RTL in %us" % self.GCS_HOLD_S,
+                             timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10)
+        self.wait_mode("BRAKE", timeout=5)
+        return self.get_sim_time()
+
+    def gcs_hold_restore_link(self):
+        self.set_heartbeat_rate(self.speedup)
+
+    def gcs_hold_batt_failsafe_init(self):
+        '''configure the common battery failsafe parameters'''
+        self.progress("Configure battery failsafe parameters")
+        self.set_parameters({
+            'BATT_LOW_VOLT': 11.5,
+            'BATT_CRT_VOLT': 10.1,
+            'BATT_FS_LOW_ACT': 0,
+            'BATT_FS_CRT_ACT': 0,
+            'FS_OPTIONS': 0,
+            'SIM_BATT_VOLTAGE': 12.5,
+        })
+
+    def gcs_hold_clear_battery_failsafe(self):
+        '''clears battery failsafe (and resets % to 100)'''
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_BATTERY_RESET,
+            p1=65535,   # battery mask
+            p2=100,      # percentage
+        )
+
+    def gcs_hold_assert_rtl_at_deadline(self, t0):
+        '''RTL must start when the hold time has passed since t0, reported as "GCS Failsafe: RTL"'''
+        hold = self.GCS_HOLD_S
+        texts = []
+
+        def mh(mav, m):
+            if m.get_type() == 'STATUSTEXT':
+                texts.append(m.text)
+        self.install_message_hook(mh)
+        try:
+            self.wait_mode("RTL", timeout=hold + 5)
+            elapsed = self.get_sim_time() - t0
+            self.progress("RTL %.1fs after the hold started" % elapsed)
+            if elapsed < hold - 2 or elapsed > hold + 3:
+                raise NotAchievedException("RTL after %.1fs, expected about %us" % (elapsed, hold))
+            tstart = self.get_sim_time()
+            while "GCS Failsafe: RTL" not in texts:
+                if self.get_sim_time_cached() - tstart > 5:
+                    raise NotAchievedException("No 'GCS Failsafe: RTL' at the deadline (got %s)" % str(texts))
+                self.wait_heartbeat()
+        finally:
+            self.remove_message_hook(mh)
+
+    def gcs_hold_assert_no_text(self, text, what, regex=False):
+        if self.statustext_in_collections(text, regex=regex):
+            raise NotAchievedException(what)
+
+    def GCSFailsafeBrakeHold(self):
+        '''Test GCS failsafe hold in Brake before RTL (FS_GCS_HOLD)'''
+        hold = self.GCS_HOLD_S
+        gcs_timeout = self.GCS_HOLD_FS_TIMEOUT_S
+        good_period = 2 * gcs_timeout
+        assert_mode_for = self.gcs_hold_assert_mode_for
+        lose_link_and_wait_for_hold = self.gcs_hold_lose_link
+        restore_link = self.gcs_hold_restore_link
+        assert_rtl_at_deadline = self.gcs_hold_assert_rtl_at_deadline
+
+        self.context_push()
+        self.gcs_hold_setup()
+        self.takeoffAndMoveAway()
+
+        self.start_subtest("Link stays lost: Brake for the hold time, then RTL")
+        t0 = lose_link_and_wait_for_hold()
+        assert_mode_for("BRAKE", hold - 5)
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link good for twice FS_GCS_TIMEOUT: hold cancelled, stays in Brake")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(5, reason="link to stay lost")
+        restore_link()
+        self.wait_statustext("GCS link back, RTL in", timeout=10)
+        t_back = self.get_sim_time()
+        self.wait_statustext("GCS link good", timeout=good_period + 5)
+        good_after = self.get_sim_time() - t_back
+        self.progress("Link good reported %.1fs after link back" % good_after)
+        if good_after < good_period - 1:
+            raise NotAchievedException("Link good reported too early (%.1fs)" % good_after)
+        # past the original deadline: no RTL
+        assert_mode_for("BRAKE", max(0, t0 + hold + 5 - self.get_sim_time()))
+
+        self.start_subtest("New link loss while in Brake starts a new hold")
+        lose_link_and_wait_for_hold()
+        restore_link()
+        self.wait_statustext("GCS link good", timeout=good_period + 10)
+        assert_mode_for("BRAKE", 5)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link flaps during the hold: original deadline kept")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(4, reason="link to stay lost")
+        restore_link()
+        self.wait_statustext("GCS link back, RTL in", timeout=10)
+        self.delay_sim_time(2, reason="link up for less than the good period")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe: RTL in", timeout=gcs_timeout + 10)
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Mode change after the link is back cancels the hold")
+        self.context_collect("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=10, check_context=True)
+        self.change_mode("LOITER")
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        assert_mode_for("LOITER", max(0, t0 + hold + 5 - self.get_sim_time()))
+
+        self.start_subtest("RC mode switch with healthy RC cancels the hold while the link is lost")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_rc(5, 1650)  # FLTMODE5 = LOITER
+        self.wait_mode("LOITER", timeout=10)
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        assert_mode_for("LOITER", max(0, t0 + hold + 5 - self.get_sim_time()))
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        # put the mode switch back to its default position without leaving LOITER
+        self.set_parameter("FLTMODE6", 5)
+        self.set_rc(5, 1800)
+
+        self.start_subtest("GCS mode change while the link is lost keeps the deadline")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        # a mode command that gets through although the link is lost
+        self.change_mode("LOITER")
+        self.wait_statustext("GCS Failsafe: no link, RTL in", timeout=10, check_context=True)
+        if self.statustext_in_collections("hold cancelled"):
+            raise NotAchievedException("Hold cancelled without a link")
+        assert_rtl_at_deadline(t0)
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Mode change away and back to Brake without a link keeps the deadline")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = lose_link_and_wait_for_hold()
+        self.delay_sim_time(3, reason="hold to run")
+        self.change_mode("LOITER")
+        self.delay_sim_time(2, reason="LOITER")
+        self.change_mode("BRAKE")
+        assert_rtl_at_deadline(t0)
+        if self.statustext_in_collections("hold cancelled"):
+            raise NotAchievedException("Hold cancelled without a link")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link loss during RTL: RTL is not interrupted")
+        self.change_mode("RTL")
+        self.delay_sim_time(2, reason="RTL to start")
+        self.context_clear_collection("STATUSTEXT")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe", timeout=gcs_timeout + 10)
+        assert_mode_for("RTL", 10)
+        if self.statustext_in_collections("Brake, RTL in"):
+            raise NotAchievedException("Hold started during RTL")
+        self.wait_rtl_complete()
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
+    def GCSFailsafeBrakeHoldEdgeCases(self):
+        '''FS_GCS_HOLD: parameter change, mission RTL leg, AUTO landing at the deadline, disarm'''
+        hold = self.GCS_HOLD_S
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        self.gcs_hold_setup()
+        self.takeoffAndMoveAway()
+
+        self.start_subtest("FS_GCS_HOLD raised during the hold: original deadline kept")
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_parameter("FS_GCS_HOLD", 2 * hold)
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.set_parameter("FS_GCS_HOLD", hold)
+        self.change_mode("LOITER")
+
+        self.start_subtest("FS_GCS_HOLD set to 0 during the hold: hold cancelled")
+        self.context_clear_collection("STATUSTEXT")
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_parameter("FS_GCS_HOLD", 0)
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        self.gcs_hold_assert_mode_for("BRAKE", max(0, t0 + hold + 5 - self.get_sim_time()))
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.set_parameter("FS_GCS_HOLD", hold)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Link lost on the RTL leg of an AUTO mission: no hold, RTL")
+        self.upload_simple_relhome_mission([
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 100, 0, 50),
+            (mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0),
+        ])
+        self.set_current_waypoint(1)
+        self.change_mode("AUTO")
+        self.wait_current_waypoint(2, timeout=120)
+        self.delay_sim_time(1, reason="RTL leg to start")
+        self.context_clear_collection("STATUSTEXT")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe", timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10, check_context=True)
+        self.wait_mode("RTL", timeout=5)
+        self.gcs_hold_assert_mode_for("RTL", 5)
+        self.gcs_hold_assert_no_text("Brake, RTL in", "Hold started on the mission RTL leg")
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.change_mode("LOITER")
+
+        self.start_subtest("Deadline reached during an AUTO landing: landing continues")
+        self.upload_simple_relhome_mission([
+            # wait 5s at the current position, so the landing starts after the mode change was seen
+            (mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, 0, 0, 50, {'p1': 5}),
+            (mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0),        # land at current position
+        ])
+        self.set_current_waypoint(1)
+        self.context_clear_collection("STATUSTEXT")
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(2, reason="hold to run")
+        # a mode command that gets through although the link is lost: the hold continues
+        self.change_mode("AUTO")
+        self.wait_statustext("GCS Failsafe: no link, RTL in", timeout=10, check_context=True)
+        self.wait_statustext("GCS Failsafe: continuing return/landing", timeout=hold + 5, check_context=True)
+        elapsed = self.get_sim_time() - t0
+        if elapsed < hold - 2 or elapsed > hold + 3:
+            raise NotAchievedException("Deadline after %.1fs, expected about %us" % (elapsed, hold))
+        self.gcs_hold_assert_mode_for("AUTO", 3)
+        self.gcs_hold_assert_no_text(r"GCS Failsafe: RTL$", "RTL started during the landing", regex=True)
+        self.wait_disarmed(timeout=120)
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.start_subtest("Disarm during the hold cancels it")
+        self.set_rc(3, 1000)  # throttle low for arming
+        self.takeoff(10, mode="GUIDED")
+        self.context_clear_collection("STATUSTEXT")
+        self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="hold to run")
+        self.disarm_vehicle(force=True)
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=10, check_context=True)
+        self.delay_sim_time(10, reason="vehicle to hit the ground")
+        self.gcs_hold_assert_no_text(r"GCS Failsafe: RTL$", "RTL started after disarm", regex=True)
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
+    def GCSFailsafeBrakeHoldOtherFailsafe(self):
+        '''FS_GCS_HOLD: a battery failsafe during the hold'''
+        hold = self.GCS_HOLD_S
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        self.gcs_hold_setup()
+        self.gcs_hold_batt_failsafe_init()
+        self.set_parameter("BATT_FS_LOW_ACT", 2)  # RTL
+        self.takeoffAndMoveAway()
+
+        self.start_subtest("Battery failsafe RTL during the hold: hold cancelled, RTL")
+        self.context_clear_collection("STATUSTEXT")
+        self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_parameter("SIM_BATT_VOLTAGE", 11.4)
+        self.wait_statustext("Battery 1 is low", timeout=hold, check_context=True)
+        self.wait_mode("RTL", timeout=5)
+        self.wait_statustext("GCS Failsafe: hold cancelled", timeout=5, check_context=True)
+        self.gcs_hold_assert_mode_for("RTL", 5)
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.set_parameter("SIM_BATT_VOLTAGE", 12.5)
+        self.gcs_hold_clear_battery_failsafe()
+        self.change_mode("LOITER")
+
+        self.start_subtest("Battery failsafe Brake during the hold: countdown kept, RTL at the deadline (KI-1)")
+        self.set_parameter("BATT_FS_LOW_ACT", 7)  # Brake or Land
+        self.context_clear_collection("STATUSTEXT")
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="hold to run")
+        self.set_parameter("SIM_BATT_VOLTAGE", 11.4)
+        self.wait_statustext("Battery 1 is low", timeout=hold, check_context=True)
+        self.wait_statustext("GCS Failsafe: no link, RTL in", timeout=5, check_context=True)
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        self.gcs_hold_assert_no_text("hold cancelled", "Brake from another failsafe cancelled the hold")
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.set_parameter("SIM_BATT_VOLTAGE", 12.5)
+        self.gcs_hold_clear_battery_failsafe()
+        self.change_mode("LAND")
+        self.wait_disarmed(timeout=120)
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
+    def GCSFailsafeBrakeHoldNoPosition(self):
+        '''FS_GCS_HOLD: Brake impossible without a position estimate, RTL path taken at once'''
+        self.context_push()
+        self.context_collect("STATUSTEXT")
+        self.gcs_hold_setup()
+        self.set_parameters({
+            "FS_EKF_THRESH": 0,  # no EKF failsafe, so the GCS failsafe decides
+            "FS_DR_ENABLE": 0,   # no dead reckoning failsafe either
+        })
+        self.takeoffAndMoveAway()
+
+        self.start_subtest("No position estimate: Brake fails, no hold, RTL falls back to Land")
+        self.wait_gps_disable(position_horizontal=True, timeout=60)
+        self.context_clear_collection("STATUSTEXT")
+        self.set_heartbeat_rate(0)
+        self.wait_statustext("GCS Failsafe: Brake failed", timeout=self.GCS_HOLD_FS_TIMEOUT_S + 10, check_context=True)
+        self.wait_mode("LAND", timeout=5)
+        self.gcs_hold_assert_no_text("Brake, RTL in", "Hold started without a position estimate")
+        self.wait_disarmed(timeout=180)
+        self.gcs_hold_restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
+    def GCSFailsafeBrakeHoldJoystickOnly(self):
+        '''FS_GCS_HOLD with a GCS joystick as the only control (no RC receiver)'''
+        self.context_push()
+        self.set_parameters({
+            "MAV_GCS_SYSID": self.mav.source_system,
+            "SIM_RC_FAIL": 1,       # no RC receiver
+            "FS_THR_ENABLE": 0,     # RC failsafe off
+            "LOG_DISARMED": 1,      # timing sensitive, avoid a stall on log open
+        })
+        self.reboot_sitl()
+        self.context_collect("STATUSTEXT")
+        hold = self.GCS_HOLD_S
+
+        # joystick: RC overrides from the GCS, sent with every ATTITUDE message
+        joystick = {"enabled": True, "values": [1500, 1500, 1000, 1500]}
+
+        def joystick_sender(mav, m):
+            if m.get_type() != 'ATTITUDE' or not joystick["enabled"]:
+                return
+            v = joystick["values"]
+            self.mav.mav.rc_channels_override_send(
+                mav.target_system, 1, v[0], v[1], v[2], v[3],
+                65535, 65535, 65535, 65535)
+        self.install_message_hook_context(joystick_sender)
+
+        def yaw_rate_dps(seconds):
+            '''mean absolute yaw rate over seconds, in degrees/second'''
+            tstart = self.get_sim_time()
+            samples = []
+            while self.get_sim_time_cached() - tstart < seconds:
+                m = self.assert_receive_message('ATTITUDE', timeout=5)
+                samples.append(abs(math.degrees(m.yawspeed)))
+            ret = sum(samples) / len(samples)
+            self.progress("Mean yaw rate %.1f deg/s over %.0fs" % (ret, seconds))
+            return ret
+
+        def lose_link():
+            joystick["enabled"] = False
+            self.set_heartbeat_rate(0)
+
+        def restore_link():
+            joystick["values"] = [1500, 1500, 1500, 1500]
+            joystick["enabled"] = True
+            self.set_heartbeat_rate(self.speedup)
+
+        def hover_with_yaw_stick():
+            self.change_mode("LOITER")
+            joystick["values"] = [1500, 1500, 1500, 1450]   # yaw stick off centre
+            self.delay_sim_time(2, reason="yaw rate to build up")
+            if yaw_rate_dps(3) < 10:
+                raise NotAchievedException("Joystick yaw not effective")
+
+        self.do_set_mode_via_command_int('LOITER')
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+        joystick["values"] = [1500, 1500, 1800, 1500]
+        self.wait_altitude(20, 30, relative=True)
+        joystick["values"] = [1500, 1500, 1500, 1500]
+        self.gcs_hold_setup()
+
+        self.start_subtest("Joystick values freeze on link loss and steer the RTL (PE-1)")
+        hover_with_yaw_stick()
+        lose_link()
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(2, reason="Brake to settle")
+        if yaw_rate_dps(3) > 3:
+            raise NotAchievedException("Brake should ignore the frozen yaw stick")
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        if yaw_rate_dps(3) < 10:
+            raise NotAchievedException("Expected the frozen yaw stick to turn the vehicle in RTL")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.start_subtest("RTL_OPTIONS ignore pilot yaw: frozen yaw stick has no effect in RTL")
+        self.set_parameter("RTL_OPTIONS", 4)
+        hover_with_yaw_stick()
+        lose_link()
+        t0 = self.gcs_hold_lose_link()
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        if yaw_rate_dps(3) > 3:
+            raise NotAchievedException("RTL should ignore the frozen yaw stick")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+        self.set_parameter("RTL_OPTIONS", 0)
+
+        self.start_subtest("FS_THR_ENABLE=7: joystick loss brakes after RC_FS_TIMEOUT, then the hold")
+        self.set_parameter("FS_THR_ENABLE", 7)  # Brake or Land
+        hover_with_yaw_stick()
+        self.context_clear_collection("STATUSTEXT")
+        tloss = self.get_sim_time()
+        lose_link()
+        self.wait_mode("BRAKE", timeout=10)
+        braked_after = self.get_sim_time() - tloss
+        self.progress("Brake %.1fs after the joystick stopped" % braked_after)
+        if braked_after >= self.GCS_HOLD_FS_TIMEOUT_S:
+            raise NotAchievedException("Expected the RC failsafe to brake before the GCS failsafe")
+        self.wait_statustext("GCS Failsafe: Brake, RTL in %us" % hold, timeout=10, check_context=True)
+        t0 = self.get_sim_time()
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        if yaw_rate_dps(3) > 3:
+            raise NotAchievedException("RTL should ignore the frozen yaw stick during RC failsafe")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.start_subtest("FS_THR_ENABLE=7 and a flapping link: original deadline kept (KI-1)")
+        hover_with_yaw_stick()
+        self.context_clear_collection("STATUSTEXT")
+        lose_link()
+        self.wait_statustext("GCS Failsafe: Brake, RTL in %us" % hold, timeout=15, check_context=True)
+        t0 = self.get_sim_time()
+        self.delay_sim_time(5, reason="link to stay lost")
+        restore_link()
+        self.wait_statustext("GCS link back, RTL in", timeout=10, check_context=True)
+        self.delay_sim_time(2, reason="link up for less than the good period")
+        # the joystick stops again: the RC failsafe selects Brake again, then the GCS failsafe re-triggers
+        lose_link()
+        self.wait_statustext("Radio Failsafe", timeout=10)
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        self.gcs_hold_assert_no_text("hold cancelled", "Flapping link with RC failsafe cancelled the hold")
+        restore_link()
+        self.wait_statustext("GCS Failsafe Cleared", timeout=60)
+
+        self.change_mode("LAND")
+        self.wait_disarmed(timeout=120)
+        self.context_pop()
+        self.setGCSfailsafe(0)
+        self.reboot_sitl()
+
+    def gcs_hold_extnav_true_pos(self):
+        '''ground-truth position from SIMSTATE'''
+        m = self.assert_receive_message('SIMSTATE')
+        return mavutil.location(m.lat * 1e-7, m.lng * 1e-7, 0, 0)
+
+    def gcs_hold_extnav_boot(self, origin):
+        '''reboot with External Nav only; set the EKF origin unless origin is None'''
+        self.set_parameter("SIM_VICON_FAIL", 0)
+        self.reboot_sitl()
+        # without a GPS, AP does not send SYSTEM_TIME unless prompted
+        self.mav.mav.system_time_send(int(time.time() * 1000000), 0)
+        if origin is not None:
+            self.set_origin(origin)
+        self.change_mode('LOITER')
+        self.wait_ready_to_arm(require_absolute=origin is not None)
+
+    def gcs_hold_extnav_takeoff(self):
+        self.set_rc_from_map({1: 1500, 2: 1500, 3: 1000, 4: 1500})
+        self.takeoff(10, mode="LOITER", require_absolute=False, timeout=180)
+        self.set_rc(3, 1500)
+        self.progress("Fly away from home in Loiter")
+        self.set_rc(2, 1300)
+        self.delay_sim_time(8, reason="copter to fly away")
+        self.set_rc(2, 1500)
+        self.delay_sim_time(5, reason="copter to stop")
+
+    def gcs_hold_extnav_max_drift(self, ref, seconds):
+        '''largest true horizontal distance from ref over seconds'''
+        max_d = 0
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < seconds:
+            max_d = max(max_d, self.get_distance(ref, self.gcs_hold_extnav_true_pos()))
+        return max_d
+
+    def GCSFailsafeBrakeHoldExtNav(self):
+        '''FS_GCS_HOLD with External Nav as the only position source (no GPS)'''
+        hold = self.GCS_HOLD_S
+        self.customise_SITL_commandline(["--serial5=sim:vicon:"])
+        self.change_mode('LOITER')
+        self.wait_ready_to_arm()
+        origin = self.assert_receive_message('GLOBAL_POSITION_INT')
+        home_true = self.gcs_hold_extnav_true_pos()
+
+        self.context_push()
+        self.gcs_hold_setup()
+        self.set_parameters({
+            "EK3_SRC1_POSXY": 6,
+            "EK3_SRC1_VELXY": 6,
+            "EK3_SRC1_POSZ": 6,
+            "EK3_SRC1_VELZ": 6,
+            "GPS1_TYPE": 0,
+            "VISO_TYPE": 1,
+            "SERIAL5_PROTOCOL": 1,
+        })
+        self.context_collect("STATUSTEXT")
+
+        self.start_subtest("X1: External Nav healthy: Brake holds, RTL at the deadline, lands at home")
+        self.gcs_hold_extnav_boot(origin)
+        self.gcs_hold_extnav_takeoff()
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(3, reason="Brake to stop the copter")
+        ref = self.gcs_hold_extnav_true_pos()
+        drift = self.gcs_hold_extnav_max_drift(ref, hold - 8)
+        self.progress("X1: largest true drift in Brake: %.2fm" % drift)
+        if drift > 2:
+            raise NotAchievedException("Brake drifted %.1fm on External Nav" % drift)
+        self.gcs_hold_assert_rtl_at_deadline(t0)
+        self.wait_disarmed(timeout=180)
+        d_home = self.get_distance(home_true, self.gcs_hold_extnav_true_pos())
+        self.progress("X1: landed %.2fm from home" % d_home)
+        if d_home > 3:
+            raise NotAchievedException("RTL landed %.1fm from home" % d_home)
+        self.gcs_hold_restore_link()
+
+        self.start_subtest("X2: External Nav lost during the hold: EKF failsafe lands, no RTL")
+        self.context_clear_collection("STATUSTEXT")
+        self.gcs_hold_extnav_boot(origin)
+        self.gcs_hold_extnav_takeoff()
+        t0 = self.gcs_hold_lose_link()
+        self.delay_sim_time(5, reason="hold to run")
+        ref = self.gcs_hold_extnav_true_pos()
+        t_fail = self.get_sim_time()
+        self.set_parameter("SIM_VICON_FAIL", 1)
+        self.wait_mode("LAND", timeout=30)
+        t_land = self.get_sim_time()
+        drift = self.get_distance(ref, self.gcs_hold_extnav_true_pos())
+        self.progress("X2: LAND %.1fs after External Nav loss; true drift %.2fm" % (t_land - t_fail, drift))
+        self.wait_statustext("EKF Failsafe", check_context=True, timeout=5)
+        self.wait_statustext("GCS Failsafe: hold cancelled", check_context=True, timeout=5)
+        self.gcs_hold_assert_mode_for("LAND", max(5, t0 + hold + 5 - self.get_sim_time()))
+        self.wait_disarmed(timeout=180)
+        self.progress("X2: total true drift from External Nav loss to touchdown: %.2fm" %
+                      self.get_distance(ref, self.gcs_hold_extnav_true_pos()))
+        self.gcs_hold_assert_no_text(r"GCS Failsafe: RTL$", "RTL after External Nav loss", regex=True)
+        self.gcs_hold_restore_link()
+
+        self.start_subtest("X3: GCS link and External Nav lost together")
+        self.context_clear_collection("STATUSTEXT")
+        self.gcs_hold_extnav_boot(origin)
+        self.gcs_hold_extnav_takeoff()
+        ref = self.gcs_hold_extnav_true_pos()
+        t_fail = self.get_sim_time()
+        self.set_parameter("SIM_VICON_FAIL", 1)
+        self.set_heartbeat_rate(0)
+        self.wait_mode("LAND", timeout=40)
+        t_land = self.get_sim_time()
+        self.progress("X3: LAND %.1fs after the loss; true drift %.2fm" %
+                      (t_land - t_fail, self.get_distance(ref, self.gcs_hold_extnav_true_pos())))
+        self.progress("X3: Brake hold started: %s" %
+                      self.statustext_in_collections("GCS Failsafe: Brake, RTL in"))
+        self.gcs_hold_assert_mode_for("LAND", max(5, t_fail + hold + 10 - self.get_sim_time()))
+        self.wait_disarmed(timeout=180)
+        self.progress("X3: total true drift to touchdown: %.2fm" %
+                      self.get_distance(ref, self.gcs_hold_extnav_true_pos()))
+        self.gcs_hold_assert_no_text(r"GCS Failsafe: RTL$", "RTL after External Nav loss", regex=True)
+        self.gcs_hold_restore_link()
+
+        self.start_subtest("X4: no EKF origin: Brake holds, the deadline RTL falls back to Land")
+        self.context_clear_collection("STATUSTEXT")
+        self.gcs_hold_extnav_boot(None)
+        self.gcs_hold_extnav_takeoff()
+        t0 = self.gcs_hold_lose_link()
+        self.gcs_hold_assert_mode_for("BRAKE", hold - 5)
+        self.wait_mode("LAND", timeout=10)
+        self.progress("X4: LAND %.1fs after the hold started" % (self.get_sim_time() - t0))
+        self.wait_statustext("Mode change to RTL failed", check_context=True, timeout=5)
+        # KI-10: the deadline message reports the mode actually entered
+        self.wait_statustext(r"GCS Failsafe: Land$", regex=True, check_context=True, timeout=5)
+        self.gcs_hold_assert_no_text(r"GCS Failsafe: RTL$", "deadline reported RTL although RTL failed", regex=True)
+        self.wait_disarmed(timeout=180)
+        self.gcs_hold_restore_link()
+
+        self.context_pop()
+        self.reboot_sitl()
+
     def TerrainFailsafe(self):
         '''test that auto mode triggers terrain failsafe if waypoint alt frame is terrain and terrain database is disabled'''
         # allow arming and takeoff in Auto mode
@@ -13772,6 +14401,12 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
              self.ThrottleFailsafe,
              self.ThrottleFailsafePassthrough,
              self.GCSFailsafe,
+             self.GCSFailsafeBrakeHold,
+             self.GCSFailsafeBrakeHoldEdgeCases,
+             self.GCSFailsafeBrakeHoldOtherFailsafe,
+             self.GCSFailsafeBrakeHoldNoPosition,
+             self.GCSFailsafeBrakeHoldJoystickOnly,
+             self.GCSFailsafeBrakeHoldExtNav,
              self.TerrainFailsafe,
              self.CustomController,
              self.WPArcs,

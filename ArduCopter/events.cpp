@@ -125,6 +125,11 @@ void Copter::handle_battery_failsafe(const char *type_str, const int8_t action)
 // failsafe_gcs_check - check for ground station failsafe
 void Copter::failsafe_gcs_check()
 {
+#if MODE_BRAKE_ENABLED
+    // run the FS_GCS_HOLD countdown, if one is active
+    failsafe_gcs_hold_update();
+#endif
+
     // Bypass GCS failsafe checks if disabled or GCS never connected
     if (g.failsafe_gcs == FS_GCS_DISABLED) {
         return;
@@ -227,6 +232,13 @@ void Copter::failsafe_gcs_on_event(void)
     } else {
         announce_failsafe("GCS");
     }
+
+#if MODE_BRAKE_ENABLED
+    // FS_GCS_HOLD: hold in Brake before the RTL
+    if (failsafe_gcs_hold_on_event(desired_action)) {
+        return;
+    }
+#endif
 
     // Call the failsafe action handler
     do_failsafe_action(desired_action, ModeReason::GCS_FAILSAFE);
