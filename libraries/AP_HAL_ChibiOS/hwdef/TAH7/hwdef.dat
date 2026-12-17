@@ -1,0 +1,213 @@
+# hw definition file for processing by chibios_pins.py
+
+# MCU class and specific type
+MCU STM32H7xx STM32H743xx
+
+# board ID for firmware load
+APJ_BOARD_ID 1153
+
+# crystal frequency, setup to use external oscillator
+OSCILLATOR_HZ 16000000
+
+FLASH_SIZE_KB 2048
+MCU_CLOCKRATE_MHZ 480
+#env OPTIMIZE -Os
+
+# start on 2th sector (1st sector for bootloader)
+FLASH_RESERVE_START_KB 128
+
+# ChibiOS system timer
+STM32_ST_USE_TIMER 5
+
+# USB
+PA11 OTG_FS_DM OTG1
+PA12 OTG_FS_DP OTG1
+
+PA13 JTMS-SWDIO SWD
+PA14 JTCK-SWCLK SWD
+
+# SPI1 for IMU1 (ICM42688)
+PA5 SPI1_SCK SPI1
+PA6 SPI1_MISO SPI1
+PA7 SPI1_MOSI SPI1
+PA4 IMU1_CS CS
+
+# SPI3 for IMU2 (ICM42688 or LSM6DSV, depending on board revision)
+PB3 SPI3_SCK SPI3
+PB4 SPI3_MISO SPI3
+PB2 SPI3_MOSI SPI3
+PA15 IMU2_CS CS
+
+# SPI4 for MAX7456 OSD
+PE2 SPI4_SCK SPI4
+PE5 SPI4_MISO SPI4
+PE6 SPI4_MOSI SPI4
+PE4 MAX7456_CS CS
+
+# two I2C bus
+I2C_ORDER I2C2 I2C4
+
+# I2C2 - Internal Baro
+PB10 I2C2_SCL I2C2
+PB11 I2C2_SDA I2C2
+
+# I2C4
+PD12 I2C4_SCL I2C4
+PD13 I2C4_SDA I2C4
+
+# ADC
+PC1 BATT_VOLTAGE_SENS ADC1 SCALE(1)
+PC3 BATT_CURRENT_SENS ADC1 SCALE(1)
+
+# TODO check if enetred values are ok
+define HAL_BATT_MONITOR_DEFAULT 4
+define HAL_BATT_VOLT_PIN 11
+define HAL_BATT_CURR_PIN 13
+define HAL_BATT_VOLT_SCALE 10.9
+define HAL_BATT_CURR_SCALE 40.0
+
+# TODO check if enetred values are ok
+PC0 PRESSURE_SENS ADC1 SCALE(2)
+define HAL_DEFAULT_AIRSPEED_PIN 10
+
+# TODO check if enetred values are ok
+PC2 RSSI_ADC ADC1
+define BOARD_RSSI_ANA_PIN 12
+
+# LED
+# green LED1 marked as B/E
+# blue LED0 marked as ACT   
+# define AP_NOTIFY_GPIO_LED_2_ENABLED 1
+PE11 LED0 OUTPUT LOW GPIO(90) # red
+PE13 LED1 OUTPUT LOW GPIO(91) # green
+define HAL_GPIO_A_LED_PIN 91
+define HAL_GPIO_B_LED_PIN 90
+
+# order of UARTs (and USB)
+SERIAL_ORDER OTG1 USART3 UART7 USART1 UART8 USART2 UART4 USART6
+
+# NOTE: DEFAULT_SERIALn_PROTOCOL refers to the SERIALn slot number, which is the
+# position in SERIAL_ORDER above - NOT the UART peripheral number. The blocks
+# below are kept in SERIAL_ORDER sequence so the two stay in sync.
+
+# SERIAL1 = USART3 (RCIN, ExpressLRS - "RF" connector)
+PD9 USART3_RX USART3
+PD8 USART3_TX USART3
+define DEFAULT_SERIAL1_PROTOCOL SerialProtocol_RCIN
+
+# SERIAL2 = UART7 (GPS - "GPS" connector)
+PE7 UART7_RX UART7
+PE8 UART7_TX UART7
+define DEFAULT_SERIAL2_PROTOCOL SerialProtocol_GPS
+
+# SERIAL3 = USART1 (USER - RX1/TX1 on HD VTX connector)
+PB14 USART1_TX USART1 NODMA
+PB15 USART1_RX USART1 NODMA
+define DEFAULT_SERIAL3_PROTOCOL SerialProtocol_None
+
+# SERIAL4 = UART8 (ESC Telemetry - "TEL" pad, RX only)
+PE0 UART8_RX UART8 NODMA
+define DEFAULT_SERIAL4_PROTOCOL SerialProtocol_ESCTelemetry
+
+# SERIAL5 = USART2 (USER - TX2/RX2)
+PD5 USART2_TX USART2
+PD6 USART2_RX USART2
+define DEFAULT_SERIAL5_PROTOCOL SerialProtocol_None
+
+# SERIAL6 = UART4 (MAVLink2, Telem1 - TX4/RX4)
+PA0 UART4_TX UART4 NODMA
+PA1 UART4_RX UART4 NODMA
+define DEFAULT_SERIAL6_PROTOCOL SerialProtocol_MAVLink2
+
+# SERIAL7 = USART6 (USER - RX6/TX6)
+PC6 USART6_TX USART6
+PC7 USART6_RX USART6
+define DEFAULT_SERIAL7_PROTOCOL SerialProtocol_None
+
+# CAN1 bus
+PD0 CAN1_RX CAN1
+PD1 CAN1_TX CAN1
+PC13 GPIO_CAN1_SILENT OUTPUT PUSHPULL SPEED_LOW LOW GPIO(70)
+
+# CAN2 bus
+PB12 CAN2_RX CAN2
+PB13 CAN2_TX CAN2
+PD11 GPIO_CAN2_SILENT OUTPUT PUSHPULL SPEED_LOW LOW GPIO(71)
+
+# Test if unnecessary remove
+#USB_VID = 0x1209
+#USB_PID = 0x5740
+
+#define HAL_USE_USB TRUE
+
+# Motors
+# The board labels motor pads 0-based (M0-M7); ArduPilot numbers its outputs from 1.
+# Pad Mn is therefore PWM n+1, configured via SERVO(n+1)_FUNCTION - e.g. pad M4 is
+# PWM 5 / SERVO5_FUNCTION. The servo pads S1-S5 are 1-based and map to PWM 9-13.
+PE14 TIM1_CH4 TIM1 PWM(1)  GPIO(50) BIDIR  # M0
+PA9  TIM1_CH2 TIM1 PWM(2)  GPIO(51)        # M1
+PA8  TIM1_CH1 TIM1 PWM(3)  GPIO(52) BIDIR  # M2
+PA10 TIM1_CH3 TIM1 PWM(4)  GPIO(53)        # M3
+PB6  TIM4_CH1 TIM4 PWM(5)  GPIO(54) BIDIR  # M4
+PB5  TIM3_CH2 TIM3 PWM(6)  GPIO(55)        # M5
+PB7  TIM4_CH2 TIM4 PWM(7)  GPIO(56) BIDIR  # M6
+PB9 TIM17_CH1 TIM17 PWM(8) GPIO(57)        # M7
+PD14 TIM4_CH3 TIM4 PWM(9)  GPIO(58) BIDIR  # S1
+PD15 TIM4_CH4 TIM4 PWM(10) GPIO(59)        # S2
+PA3  TIM2_CH4 TIM2 PWM(11) GPIO(60) BIDIR  # S3
+PA2  TIM2_CH3 TIM2 PWM(12) GPIO(61)        # S4
+PB8 TIM16_CH1 TIM16 PWM(13) GPIO(62)       # S5
+
+# microSD support
+PC8  SDMMC1_D0  SDMMC1
+PC9  SDMMC1_D1  SDMMC1
+PC10 SDMMC1_D2  SDMMC1
+PC11 SDMMC1_D3  SDMMC1
+PC12 SDMMC1_CK  SDMMC1
+PD2  SDMMC1_CMD SDMMC1
+
+DMA_PRIORITY SPI1* SPI3*
+DMA_NOSHARE SPI1* SPI3* TIM1* TIM3* TIM4*
+
+# spi devices
+# SPI1/2/3 are clocked from PLL1_Q = 80MHz. The fastest SCK is 40MHz, halved until it is
+# at or below the requested high speed - so 16*MHZ runs at 10MHz and 8*MHZ at 5MHz.
+SPIDEV imu1         SPI1 DEVID1 IMU1_CS      MODE3  2*MHZ 16*MHZ   # ICM42688, runs at 10MHz
+# IMU2 is an ICM42688, an LSM6DSV or an LSM6DSOW depending on board revision. All share IMU2_CS; each
+# driver checks WHO_AM_I before writing anything, so only the fitted chip gets configured.
+SPIDEV imu2_icm     SPI3 DEVID1 IMU2_CS      MODE3  2*MHZ 16*MHZ   # ICM42688, runs at 10MHz
+SPIDEV imu2_lsm     SPI3 DEVID1 IMU2_CS      MODE3  2*MHZ 8*MHZ    # LSM6DSV, 10MHz max - runs at 5MHz for margin
+SPIDEV osd          SPI4 DEVID4 MAX7456_CS   MODE0  10*MHZ 10*MHZ
+
+IMU Invensensev3 SPI:imu1     ROTATION_ROLL_180
+IMU Invensensev3 SPI:imu2_icm ROTATION_ROLL_180_YAW_270
+# LSM6DSV rotation verified on the bench - same orientation as the ICM42688
+IMU LSM6DSV      SPI:imu2_lsm ROTATION_ROLL_180_YAW_270
+# LSM6DSOW uses the ASM330 driver; its axes match the LSM6DSV16X datasheet, not yet bench verified
+IMU ASM330       SPI:imu2_lsm ROTATION_ROLL_180_YAW_270
+define HAL_DEFAULT_INS_FAST_SAMPLE 3
+
+# DPS368 on I2C - uses the DPS310 driver (same register map and product ID)
+# TEMPORARILY DISABLED while baro problems are investigated. To re-enable, restore the BARO
+# line AND remove HAL_BARO_ALLOW_INIT_NO_BARO - that define also skips all baro pre-arm checks.
+BARO DPS310 I2C:0:0x76
+# define HAL_BARO_ALLOW_INIT_NO_BARO 1
+
+# no built-in compass, but probe the i2c bus for all possible
+# external compass types
+define ALLOW_ARM_NO_COMPASS
+define AP_COMPASS_PROBING_ENABLED 1
+define HAL_I2C_INTERNAL_MASK 0
+define HAL_COMPASS_AUTO_ROT_DEFAULT 2
+
+define HAL_OS_FATFS_IO 1
+
+# use last 2 pages for flash storage
+# H743 has 16 pages of 128k each
+define HAL_STORAGE_SIZE 32768
+STORAGE_FLASH_PAGE 14
+
+# setup for OSD
+define OSD_ENABLED 1
+define HAL_OSD_TYPE_DEFAULT 1
+ROMFS_WILDCARD libraries/AP_OSD/fonts/font*.bin
