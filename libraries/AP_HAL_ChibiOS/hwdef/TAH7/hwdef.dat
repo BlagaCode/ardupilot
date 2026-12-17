@@ -4,7 +4,9 @@
 MCU STM32H7xx STM32H743xx
 
 # board ID for firmware load
-APJ_BOARD_ID 1153
+# 1126 matches the bootloader installed on the board. It is the ID of
+# AP_HW_QioTekAdeptH743, so always load this firmware as custom firmware.
+APJ_BOARD_ID 1126
 
 # crystal frequency, setup to use external oscillator
 OSCILLATOR_HZ 16000000
