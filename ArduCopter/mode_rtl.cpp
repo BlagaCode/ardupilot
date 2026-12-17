@@ -207,7 +207,12 @@ void ModeRTL::climb_start()
     }
 
     // hold current yaw during initial climb
-    auto_yaw.set_mode(AutoYaw::Mode::HOLD);
+    // RTL_FIX_ALT_M descent on the way home follows WP_YAW_BEHAVIOR like the return leg
+    if (fixed_alt_sloped) {
+        auto_yaw.set_mode_to_default(true);
+    } else {
+        auto_yaw.set_mode(AutoYaw::Mode::HOLD);
+    }
 }
 
 // rtl_return_start - initialise return to home
@@ -449,6 +454,9 @@ void ModeRTL::build_path()
     // climb target is above our origin point at the return altitude
     rtl_path.climb_target = Location(rtl_path.origin_point.lat, rtl_path.origin_point.lng, rtl_path.return_target.alt, rtl_path.return_target.get_alt_frame());
 
+    // RTL_FIX_ALT_M may move the climb target towards home
+    fixed_alt_update_climb_target();
+
     // descent target is below return target at rtl_alt_final_m
     rtl_path.descent_target = Location(rtl_path.return_target.lat, rtl_path.return_target.lng, alt_final_m.get() * 100, Location::AltFrame::ABOVE_HOME);
 
@@ -536,6 +544,11 @@ void ModeRTL::compute_return_target()
             rtl_path.return_target.set_alt_m(0, Location::AltFrame::ABOVE_HOME);
             gcs().send_text(MAV_SEVERITY_WARNING, "RTL: unexpected error calculating target alt");
         }
+    }
+
+    // RTL_FIX_ALT_M replaces the altitude rules below, including the no-descent rule
+    if (compute_fixed_alt_target(curr_alt_m)) {
+        return;
     }
 
     // set new target altitude to return target altitude

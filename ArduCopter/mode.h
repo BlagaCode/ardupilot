@@ -1551,6 +1551,9 @@ public:
     };
     ModeRTL::RTLAltType get_alt_type() const;
 
+    // returns the reason RTL_FIX_ALT_M cannot be used, or nullptr
+    const char *fixed_alt_conflict() const;
+
     // parameter accessors
     float get_altitude_m() const { return altitude_m.get(); }
     float get_speed_ms() const { return speed_ms.get(); }
@@ -1589,6 +1592,10 @@ private:
     void loiterathome_run();
     void build_path();
     void compute_return_target();
+    bool compute_fixed_alt_target(float curr_alt_m);
+    void fixed_alt_update_climb_target();
+    bool fixed_alt_active = false;  // true if RTL_FIX_ALT_M set the return target altitude
+    bool fixed_alt_sloped = false;  // true if the copter descends on the way home (RTL_FIX_DIST_M)
 
     // RTL parameters
     AP_Float altitude_m;
