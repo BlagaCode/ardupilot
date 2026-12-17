@@ -16090,7 +16090,7 @@ RTL_ALT_M 111
             # the hold keeps the altitude: the fixed altitude only applies once RTL starts
             self.progress("Ensuring Brake at %um during the hold" % start_alt)
             while self.get_sim_time_cached() - t0 < self.GCS_HOLD_S - 5:
-                m = self.assert_receive_message('GLOBAL_POSITION_INT')
+                m = self.assert_receive_message('GLOBAL_POSITION_INT', timeout=5)
                 alt = m.relative_alt / 1000.0  # mm -> m
                 if self.mav.flightmode != 'BRAKE':
                     raise NotAchievedException("Left Brake during the hold (%s)" % self.mav.flightmode)
@@ -16235,10 +16235,10 @@ RTL_ALT_M 111
 
         def check_hold(t0, seconds):
             '''Brake keeps altitude (3m) and position (3m after the first 5s) until seconds after t0'''
-            start = self.assert_receive_message('GLOBAL_POSITION_INT')
+            start = self.assert_receive_message('GLOBAL_POSITION_INT', timeout=5)
             ref = None
             while self.get_sim_time_cached() - t0 < seconds:
-                m = self.assert_receive_message('GLOBAL_POSITION_INT')
+                m = self.assert_receive_message('GLOBAL_POSITION_INT', timeout=5)
                 if self.mav.flightmode != 'BRAKE':
                     raise NotAchievedException("Left Brake during the hold (%s)" % self.mav.flightmode)
                 if abs(m.relative_alt - start.relative_alt) > 3000:
