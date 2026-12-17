@@ -12551,16 +12551,25 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         self.wait_current_waypoint(4, timeout=60)
         self.wait_disarmed()
 
+    def rtl_fixed_alt_position(self):
+        '''return the next GLOBAL_POSITION_INT and its distance from home. Waits up to 5s (wallclock):
+        during long runs at SIM_SPEEDUP 4 the test can miss position messages for over a second'''
+        m = self.assert_receive_message('GLOBAL_POSITION_INT', timeout=5)
+        home = self.mav.messages.get("HOME_POSITION", None)
+        if home is None:
+            home = self.poll_home_position(quiet=True)
+        return m, self.get_distance_int(home, m)
+
     def rtl_fixed_alt_check_return(self, expected_alt, alt_tolerance=3, max_move=10, timeout=300):
         '''called just after RTL starts: the vehicle must reach expected_alt
         close to where RTL started, return home at that altitude, then land'''
-        start = self.assert_receive_message('GLOBAL_POSITION_INT')
+        start, _ = self.rtl_fixed_alt_position()
         tstart = self.get_sim_time()
         reached = False
         while True:
             if self.get_sim_time_cached() - tstart > timeout:
                 raise AutoTestTimeoutException("RTL did not get home")
-            m = self.assert_receive_message('GLOBAL_POSITION_INT')
+            m, home_distance = self.rtl_fixed_alt_position()
             alt = m.relative_alt / 1000.0  # mm -> m
             moved = self.get_distance_int(start, m)
             if not reached:
@@ -12571,13 +12580,13 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                     raise NotAchievedException("Moved %.1fm before reaching %.1fm (alt=%.1fm)" %
                                                (moved, expected_alt, alt))
                 continue
-            if self.distance_to_home(use_cached_home=True) < 5:
+            if home_distance < 5:
                 break
             if abs(alt - expected_alt) > alt_tolerance:
                 raise NotAchievedException("Altitude %.1fm on the way home, expected %.1fm" % (alt, expected_alt))
         self.progress("Home at %.1fm, waiting for landing" % alt)
         self.wait_disarmed(timeout=180)
-        home_distance = self.distance_to_home(use_cached_home=True)
+        _, home_distance = self.rtl_fixed_alt_position()
         if home_distance > 5:
             raise NotAchievedException("Landed %.1fm from home" % home_distance)
 
@@ -12586,9 +12595,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         '''called just after RTL starts above expected_alt and further than level_dist from home (RTL_FIX_DIST_M):
         the vehicle must descend steadily on the way home, be at expected_alt level_dist from home, hold it
         to home, then land at home. expect_heading (degrees) is checked half way down the slope'''
-        start = self.assert_receive_message('GLOBAL_POSITION_INT')
+        start, start_dist = self.rtl_fixed_alt_position()
         start_alt = start.relative_alt / 1000.0
-        start_dist = self.distance_to_home(use_cached_home=True)
         if start_dist < level_dist + 2 * level_margin:
             raise NotAchievedException("RTL started %.1fm from home, too close for a sloped return" % start_dist)
         self.progress("Sloped return from %.1fm at %.1fm, level at %.1fm from %.0fm" %
@@ -12600,9 +12608,8 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
         while True:
             if self.get_sim_time_cached() - tstart > timeout:
                 raise AutoTestTimeoutException("RTL did not get home")
-            m = self.assert_receive_message('GLOBAL_POSITION_INT')
+            m, dist = self.rtl_fixed_alt_position()
             alt = m.relative_alt / 1000.0
-            dist = self.distance_to_home(use_cached_home=True)
             if dist < 5:
                 break
             if alt > start_alt + alt_tolerance:
@@ -12620,7 +12627,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
                         raise NotAchievedException("Altitude %.1fm %.1fm from home, expected about %.1fm on the slope" %
                                                    (alt, dist, profile_alt))
                 if not heading_checked and dist < mid_dist:
-                    heading = self.assert_receive_message('VFR_HUD').heading
+                    heading = self.assert_receive_message('VFR_HUD', timeout=5).heading
                     self.progress("Heading %u half way down the slope (alt=%.1fm), expected %u" %
                                   (heading, alt, expect_heading))
                     if abs(mavextra.wrap_180(heading - expect_heading)) > 20:
@@ -12633,7 +12640,7 @@ class AutoTestCopter(vehicle_test_suite.TestSuite):
             raise NotAchievedException("Heading was not checked on the slope")
         self.progress("Home at %.1fm, waiting for landing" % alt)
         self.wait_disarmed(timeout=180)
-        home_distance = self.distance_to_home(use_cached_home=True)
+        _, home_distance = self.rtl_fixed_alt_position()
         if home_distance > 5:
             raise NotAchievedException("Landed %.1fm from home" % home_distance)
 
